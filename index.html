@@ -88,7 +88,7 @@
     <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.7 秒。</li>
     <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉動鏡頭選位置，<b>放開手指</b>場景就在那裡展開。</li>
     <li><b>走進去：</b>場景固定在真實空間，往前走一小步就進到裡面，也可以左右走、蹲下看。</li>
-    <li><b>換位置：</b>場景展開後握拳 0.5 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
+    <li><b>換位置：</b>場景展開後握拳 1 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
     <li><b>收回：</b>舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
   </ol>
   <p style="color:#ffc857">粒子會遮住部分視線。請慢慢走、避開樓梯與家具，最好有人在旁邊看著。</p>
@@ -154,7 +154,8 @@ const CFG = {
   minBox: 0.10,           // 選取框最小邊長（佔畫面比例）
   countStepMs: 600,       // 倒數每一拍的長度
   lostMs: 4000,           // 捏著照片時手離開畫面多久，就視為放開
-  fistMs: 500,            // 握拳多久抓起場景
+fistMs: 900,            // 握拳多久抓起場景
+  stillAccel: 0.15,       // 加速度低於這個值（m/s²）視為手機靜止
   palmMs: 1500,           // 張開手掌靜止多久收回
   palmMove: 0.05,         // 手掌靜止容許的位移（佔畫面比例）
   pinchOff: 0.46,         // 放開門檻：畫面上的指距 ÷ 手掌長（捏合門檻在面板的「捏合靈敏度」調整）
@@ -342,7 +343,7 @@ function analyseHand(lm, w, label, prev) {
   }
   // 收回用的手掌要直立且夠大，排除走路時背景被誤認成手
   const upright = lm[9].y < lm[0].y - 0.05 && palm > 0.1;
-  return { lm, tip, label, pinch, fist, point, palmOpen, upright,
+  return { lm, tip, label, pinch, fist, point, palmOpen, upright, palm,
     pinchAt: { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 }, center: { x: lm[9].x, y: lm[9].y } };
 }
 
@@ -356,7 +357,7 @@ function detectHands(now) {
   hands.ms = performance.now() - now;
 
   // 依畫面位置由左到右排序
-  const raw = r.landmarks.map((lm, i) => ({ lm, w: r.worldLandmarks[i], label: r.handedness[i]?.[0]?.categoryName }))
+  const raw = r.landmarks.map((lm, i) => ({ lm, w: r.worldLandmarks[i], label: r.handedness[i]?.[0]?.categoryName, score: r.handedness[i]?.[0]?.score ?? 1 }))
     .sort((a, b) => a.lm[0].x - b.lm[0].x);
   // 同一隻手偶爾會被重複偵測，太靠近的視為同一隻
   if (raw.length === 2 && Math.hypot(raw[0].lm[0].x - raw[1].lm[0].x, raw[0].lm[0].y - raw[1].lm[0].y) < 0.05
@@ -365,7 +366,7 @@ function detectHands(now) {
   hands.list = raw.map(h => {
     // 用手腕距離找出上一輪的同一隻手，手的數量改變時狀態也能延續
     const near = prev.find(p => Math.hypot(p.lm[0].x - h.lm[0].x, p.lm[0].y - h.lm[0].y) < 0.15);
-    return analyseHand(h.lm, h.w, h.label, near);
+    return Object.assign(analyseHand(h.lm, h.w, h.label, near), { score: h.score });
   });
   updateGestures(now);
 }
@@ -459,11 +460,11 @@ function updatePalmReset(now) {
   else if (now - app.palmStart >= CFG.palmMs) resetScan('張掌');
 }
 
-/** 場景展開後握拳 0.5 秒：把整個場景收成一顆光點握在手裡，張開手才在新位置展開 */
+/** 場景展開後握拳 1 秒：把整個場景收成一顆光點握在手裡，張開手才在新位置展開 */
 function updateFist(now) {
-  const h = isMoving() ? null : hands.list.find(h => h.fist);   // 走動時不接受，避免誤觸
+  const h = isMoving() ? null : hands.list.find(h => h.fist && h.palm > 0.12 && h.score > 0.8);   // 走動時不接受，避免誤觸
   if (!h) { if (now - app.fistLast > 250) app.fistStart = 0; return !!app.fistStart; }
-  if (!app.fistStart) app.fistStart = now;
+  if (!app.fistStart || Math.hypot(h.center.x - app.fistFrom.x, h.center.y - app.fistFrom.y) > 0.12) { app.fistStart = now; app.fistFrom = h.center; }   // 拳頭要停住，路過或誤認的不算
   app.fistLast = now; app.fistAt = h.center;
   app.palmStart = 0; app.palmArmed = false;
   if (now - app.fistStart >= CFG.fistMs) { app.fistStart = 0; holdScene(h.center); }
@@ -471,7 +472,7 @@ function updateFist(now) {
 }
 function holdScene(at) {
   cloud.held = { fist: true, x: at.x, y: at.y, sx: at.x, sy: at.y, at: now0() - 600, seen: now0(), openAt: 0, lost: false };
-  resetWalk();
+  diag.grabs++;
   setState('HELD', app.note);
 }
 const now0 = () => performance.now();
@@ -486,15 +487,16 @@ function updateHeld(now) {
     if (held.fist ? h.fist : h.pinch) { held.x = at(h).x; held.y = at(h).y; held.openAt = 0; }
     else if (!held.openAt) held.openAt = now;
     else if (now - held.openAt > 150) releaseHeld();            // 連續看到張開才算放開，避免短暫誤判
-  } else if (now - held.seen > CFG.lostMs) releaseHeld();       // 手離開畫面太久，視為放開
+  } else if (now - held.seen > CFG.lostMs) releaseHeld(held.fist);       // 手離開畫面太久，視為放開
 }
-function releaseHeld() {
+/** stay：握拳後手不見了，多半是誤判，場景放回原位而不是換到別處 */
+function releaseHeld(stay) {
   if (cloud.form > 0.02) return;                                // 還在收成光點，下一次偵測再放
   const { held } = cloud;
   cloud.held = null;
   cloud.from = cloud.scatter = 0;
   app.palmArmed = false; app.palmClear = app.palmStart = 0;     // 放開後手是張開的，不能誤判成收回
-  placeStand(camAt(held.sx, held.sy));                          // 場景朝手指所指的方向展開
+  if (!stay) { resetWalk(); placeStand(camAt(held.sx, held.sy)); }   // 場景朝手指所指的方向展開
   if (app.state === 'HELD') { buildScene(); setState('EXPAND', app.note); }
 }
 
@@ -1007,7 +1009,22 @@ const world = {
 /* 定位引擎偶爾會瞬間跳位（重新校正比例、重新定位）。人不可能在一幀內移動那麼遠，
  * 所以把跳動量記成補償值扣掉，場景就會留在原本的相對位置，不會突然飛走。 */
 const stab = { p: null, q: null, t: 0, off: null, yaw: 0, out: null, limited: false, gain: 1 };   // gain：引擎距離 → 真實公尺的比例
-const diag = { jumps: 0, limited: 0, resets: [], lost: 0 };       // 除錯紀錄：?debug 與面板會顯示
+/* 用動作感測器判斷手機是否真的靜止。走路、彎腰一定會產生加速度；
+ * 感測器說沒動、定位卻說在移動，就是定位漂移，可以放心扣掉。沒有感測器資料時一律照引擎的位置走。 */
+const imu = {
+  at: 0, level: 9, base: 9.8, since: 0,
+  feed(e, now) {
+    const a = e.acceleration, g = e.accelerationIncludingGravity, dt = clamp(now - this.at, 1, 200);
+    let v;
+    if (a && a.x !== null && a.x !== undefined) v = Math.hypot(a.x, a.y, a.z);
+    else if (g && g.x !== null) { const m = Math.hypot(g.x, g.y, g.z); this.base += (m - this.base) * (1 - Math.exp(-dt / 1000)); v = Math.abs(m - this.base) * 1.5; }
+    else return;
+    this.level = Math.max(v, this.level * Math.exp(-dt / 400)); this.at = now;      // 保留最近的峰值，兩步之間不會被當成靜止
+    if (this.level > CFG.stillAccel) this.since = 0; else if (!this.since) this.since = now;
+  },
+  still(now) { return now - this.at < 250 && this.since > 0 && now - this.since > 300; },
+};
+const diag = { drift: 0, grabs: 0, jumps: 0, limited: 0, resets: [], lost: 0 };       // 除錯紀錄：?debug 與面板會顯示
 const yawOf = q => {
   const f = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
   if (Math.hypot(f.x, f.z) < 0.3) f.set(0, 1, 0).applyQuaternion(q);
@@ -1020,13 +1037,15 @@ function feedPose(rp, rq, status, now) {
   if (!stab.p) Object.assign(stab, { off: new THREE.Vector3(), yaw: 0, out: p.clone(), p: p.clone(), q: q.clone(), t: now });
   const dt = clamp((now - stab.t) / 1000, 0.001, 0.5);
   if (cloud) {                                                    // 沒有場景時不必補償，直接採用引擎座標
-    const turned = stab.q.angleTo(q) > Math.max(0.35, 9 * dt), moved = p.distanceTo(stab.p) > Math.max(0.5, 8 * dt);
+    const turned = stab.q.angleTo(q) > Math.max(0.35, 9 * dt), moved = p.distanceTo(stab.p) * stab.gain > Math.max(0.15, 4 * dt);
     if (status !== 'NORMAL' && !stab.limited) diag.limited++;
     stab.limited = status !== 'NORMAL';
     if (turned || moved) diag.jumps++;
     if (turned) stab.yaw += yawOf(stab.q) - yawOf(q);
-    // 只在瞬間跳動時補償。其他時候一律照引擎的位置走，場景才會固定在原地而不是跟著人移動
-    if (turned || moved) stab.off.copy(stab.out).sub(p.clone().multiplyScalar(stab.gain).applyAxisAngle(Y, stab.yaw));
+    const still = imu.still(now);
+    if (still && !moved) diag.drift += p.distanceTo(stab.p) * stab.gain;
+    // 只在瞬間跳動、或手機確實靜止時補償。其他時候一律照引擎的位置走，場景才會固定在原地而不是跟著人移動
+    if (turned || moved || still) stab.off.copy(stab.out).sub(p.clone().multiplyScalar(stab.gain).applyAxisAngle(Y, stab.yaw));
   } else { stab.yaw = 0; stab.off.set(0, 0, 0); stab.limited = false; }
   stab.p.copy(p); stab.q.copy(q); stab.t = now;
 
@@ -1172,6 +1191,7 @@ function updateWalkHands(now) {
 /** 踏步偵測：找加速度的規律起伏，連續兩步才開始算，避免點頭誤觸 */
 const step = { base: 9.8, high: false, last: 0, at: 0 };
 function onMotion(e) {
+  imu.feed(e, performance.now());
   const a = e.accelerationIncludingGravity;
   if (world.on || !a || a.x === null) return;
   const mag = Math.hypot(a.x, a.y, a.z), now = performance.now(), r = e.rotationRate;
@@ -1957,7 +1977,7 @@ glCanvas.addEventListener('click', e => {
   const cx = Math.min(e.clientX, innerWidth - e.clientX) / innerWidth, cy = Math.min(e.clientY, innerHeight - e.clientY) / innerHeight;
   if (hasCloud() && cx < 0.15 && cy < 0.3) { if (!isMoving()) resetScan('點角落'); return; }
   $('bar').hidden = !$('bar').hidden;
-  const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、${cloud ? `已走 ${walked().toFixed(2)} 公尺` : '尚未展開場景'}、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
+  const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、${cloud ? `已走 ${walked().toFixed(2)} 公尺` : '尚未展開場景'}、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、扣除漂移 ${diag.drift.toFixed(2)} 公尺、握拳抓起 ${diag.grabs} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
   if (crashed) log.push('上次看場景時頁面被系統關閉，已自動改用流暢畫質');
   if (diag.lost) log.push(`顯示晶片重置 ${diag.lost} 次`);
   if (fill.error || (fill.note && !fill.busy)) log.push(fill.note + (fill.error ? '：' + fill.error : ''));
@@ -1981,7 +2001,7 @@ addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', resize);
 
 if (!isSecureContext) $('startMsg').textContent = '目前不是 HTTPS 連線，瀏覽器會封鎖相機。請改用 https:// 網址（例如 GitHub Pages）。';
-if (DEBUG) window.__vrg = { analyseHand, fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
+if (DEBUG) window.__vrg = { imu, analyseHand, fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
 </script>
 </body>
 </html>
