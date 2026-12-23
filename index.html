@@ -63,6 +63,7 @@
     <label>場景距離 <input id="sDist" type="range" min="0" max="3" step="0.1"><output></output></label>
     <label>雙眼視差 <input id="sSep" type="range" min="0" max="0.12" step="0.002"><output></output></label>
     <label>畫面內移 <input id="sShift" type="range" min="0" max="0.25" step="0.005"><output></output></label>
+    <label>捏合靈敏度 <input id="sPinch" type="range" min="0.12" max="0.4" step="0.01"><output></output></label>
   </div>
   <button id="btnReset">收回粒子</button>
   <button id="btnCenter">抓取中央（免手勢）</button>
@@ -84,7 +85,7 @@
   <ol>
     <li>清出至少 2～3 公尺的空間，站好後按啟動，允許相機與動作感測。</li>
     <li>照提示拿著手機<b>慢慢前後左右移動</b>，讓它認識空間，再放進眼鏡。</li>
-    <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.5 秒。</li>
+    <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.7 秒。</li>
     <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉動鏡頭選位置，<b>放開手指</b>場景就在那裡展開。</li>
     <li><b>走進去：</b>場景固定在真實空間，往前走一小步就進到裡面，也可以左右走、蹲下看。</li>
     <li><b>換位置：</b>場景展開後握拳 0.5 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
@@ -130,7 +131,8 @@ const CFG = {
     mid: { name: '標準', particles: 160 * 160, dpr: 1.6, extra: 14000, step: 2 },
     high: { name: '高', particles: 230 * 230, dpr: 2, extra: 24000, step: 2 },
   },
-  grabMs: 500,            // 右手捏合多久觸發抓取
+  grains: 1600,           // 捏住時聚成一團的白色顆粒數
+  grabMs: 700,            // 右手捏合多久觸發抓取
   grabBox: 0.56,          // 中央抓取框佔單眼畫面的比例
   expandMs: 1800,         // 飛散 → 聚合 → 展開的總時間
   collapseMs: 900,        // 收回動畫的時間
@@ -154,7 +156,7 @@ const CFG = {
   fistMs: 500,            // 握拳多久抓起場景
   palmMs: 1500,           // 張開手掌靜止多久收回
   palmMove: 0.05,         // 手掌靜止容許的位移（佔畫面比例）
-  pinchOn: 0.33, pinchOff: 0.46,  // 捏合門檻：畫面上的指距 ÷ 手掌長（放開門檻較寬，避免抖動）
+  pinchOff: 0.46,         // 放開門檻：畫面上的指距 ÷ 手掌長（捏合門檻在面板的「捏合靈敏度」調整）
 };
 const DEBUG = new URLSearchParams(location.search).has('debug'); // 網址加 ?debug 顯示 FPS
 
@@ -164,7 +166,7 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'high', fill: false };
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'high', fill: false, pinch: 0.24 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -176,7 +178,7 @@ try {
 
 /* =====================================================================
  * 1. 狀態機
- *    SEARCH ──右手捏合 0.5 秒──────────────┐
+ *    SEARCH ──右手捏合 0.7 秒──────────────┐
  *       ⇅                                  ▼
  *    FRAMING（雙手框選）→ COUNTDOWN → COMPUTING → HELD → EXPAND → DONE
  *    單手捏合時，照片粒子會停在指尖（cloud.held），放開手指才在該方向展開；
@@ -325,7 +327,7 @@ function analyseHand(lm, w, label, prev) {
   const reach = [8, 12, 16, 20].map(t => dist3(w[t], w[0]) / (dist3(w[t - 2], w[0]) || 1e-6)); // >1 表示手指伸直
   const straight = reach.map(r => r > 1.12);
   const fist = reach.every(r => r < (prev?.fist ? 1.08 : 0.97));   // 四指都彎起；放開門檻較寬，避免抖動
-  const pinch = !fist && gap < (prev?.pinch ? CFG.pinchOff : CFG.pinchOn);
+  const pinch = !fist && gap < (prev?.pinch ? CFG.pinchOff : settings.pinch);
   // 只伸食指（容許另一指沒收好）：用於雙手框選，也避免拿著照片的手被當成框選
   const point = straight[0] && !pinch && straight.slice(1).filter(Boolean).length <= 1;
   const palmOpen = straight.every(Boolean) && gap > CFG.pinchOff + 0.04;
@@ -383,7 +385,7 @@ function updateGestures(now) {
   updateGrab(now);
 }
 
-/** 右手捏合 0.5 秒：抓取畫面中央 */
+/** 右手捏合 0.7 秒：抓取畫面中央 */
 function updateGrab(now) {
   const h = rightHand();
   if (h?.pinch) {
@@ -1275,12 +1277,12 @@ function updateFov() {
 }
 
 const CLOUD_VERT = `
-  #define BALL 0.024          // 光點半徑（公尺，位在鏡頭前 1.2 公尺處）
+  #define BALL 0.042          // 光點半徑（公尺，位在鏡頭前 1.2 公尺處）
   attribute vec3 color, aWorld; attribute vec4 aRnd; attribute float aGap, aExtra;
   uniform mat4 uCapture;    // 擷取瞬間的相機姿態
   uniform mat4 uAnchor;     // 場景在現實空間中的位置與方向
   uniform vec4 uSrc;        // 照片原位置：中心 x,y 與寬,高（公尺，相機座標）
-  uniform vec3 uTint;       // 照片的主色（提亮後），光點用
+  uniform float uGrain;     // 光點使用的粒子比例
   uniform vec3 uHead;       // 使用者頭部位置
   uniform vec3 uPull;       // 從照片中心指向捏合點
   uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist, uSides, uFresh, uBall;
@@ -1292,10 +1294,11 @@ const CLOUD_VERT = `
     vec3 breathe = vec3(sin(t * 0.7 + aRnd.x * 6.3), sin(t * 0.9 + aRnd.y * 6.3), sin(t * 0.6 + aRnd.z * 6.3));
 
     // 起點：擷取當下照片在現實中的位置
-    // 握在手上時（uBall = 1）所有粒子聚成一顆緩慢旋轉的小光球
+    // 握在手上時（uBall = 1）：抽出一部分粒子，聚成一團鬆散的白色小顆粒，中間密、邊緣疏，各自微微飄動
     vec3 rect = vec3(uSrc.xy + c * uSrc.zw, -uDist);
-    float sp = uTime * 1.5, cs = cos(sp), sn = sin(sp);
-    vec3 orb = vec3(cs * dir.x + sn * dir.z, dir.y, cs * dir.z - sn * dir.x) * BALL * pow(aRnd.w, 0.4) * (1.0 + 0.08 * sin(uTime * 3.0));
+    vec4 h = fract(sin(vec4(dot(aRnd, vec4(12.99, 78.23, 37.72, 4.58)), dot(aRnd, vec4(39.35, 11.14, 83.16, 53.42)), dot(aRnd, vec4(73.16, 52.24, 9.15, 31.7)), dot(aRnd, vec4(26.65, 94.67, 61.93, 17.26)))) * 43758.5453);
+    float ca = h.x * 6.2832 + uTime * (0.3 + 0.5 * h.w), cz = h.y * 2.0 - 1.0;
+    vec3 orb = (vec3(cos(ca) * sqrt(1.0 - cz * cz), cz, sin(ca) * sqrt(1.0 - cz * cz)) * pow(h.z, 0.62) * (1.0 + 0.35 * step(0.85, h.w)) + breathe * 0.05) * BALL;
     vec3 src = (uCapture * vec4(mix(rect, vec3(uSrc.xy, -uDist) + orb, uBall), 1.0)).xyz;
 
     // 終點：每顆粒子在現實空間的實際座標（公尺）；邊緣粒子較稀疏、會漂浮呼吸
@@ -1322,7 +1325,7 @@ const CLOUD_VERT = `
     gl_Position = projectionMatrix * mv;
     float loose = clamp(uScatter * 1.4, 0.0, 1.0);
     // 聚合時粒子互相重疊成實體表面，飛散與邊緣則縮小成顆粒
-    float size = mix(mix(uSrcGap, BALL * 0.08, uBall), aGap, f) * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
+    float size = mix(mix(uSrcGap, BALL * (0.045 + 0.05 * h.w) * step(fract(h.x * 17.3 + h.w * 31.1), uGrain), uBall), aGap, f) * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
     size *= step(edge * f * 0.62, aRnd.z + 0.02);        // 邊緣隨機抽掉粒子，形成顆粒感
     size *= mix(1.0 - min(aExtra, 1.0), 1.0, f) * (aExtra > 1.5 ? uFresh : 1.0);                   // 背景與側面的補充粒子，展開時才長出來
     size *= mix(1.0, 1.0 - 0.6 * inside, f);             // 身邊的粒子縮小，不擋視線也不拖慢畫面
@@ -1334,8 +1337,7 @@ const CLOUD_VERT = `
     vColor = color * (1.03 + 0.3 * loose + 0.3 * twinkle * luma) + vec3(0.21, 0.84, 0.70) * scan * 0.7;
     vGlow = (0.04 + 0.4 * max(loose, edge)) * luma + scan * 0.25;
     float ball = uBall * (1.0 - f) * (1.0 - loose);
-    float rim = smoothstep(0.15, 1.0, length(orb.xy) / BALL);
-    vColor = mix(vColor, mix(vec3(1.0, 0.99, 0.95), uTint, rim), ball); vGlow *= 1.0 - ball;   // 中心發白、外圈帶照片的主色
+    vColor = mix(vColor, vec3(0.6 + 0.4 * fract(h.y * 53.7) + 0.2 * sin(uTime * 4.0 + h.w * 40.0)), ball); vGlow *= 1.0 - ball;   // 白色顆粒，明暗不一並微微閃爍
   }`;
 // 圓點：中心不透明（深色也看得見），外圍是疊加式柔光
 const CLOUD_FRAG = `
@@ -1375,7 +1377,7 @@ function createCloud(photo, box, pullAt) {
   const u = v => ({ value: v });
   const mat = new THREE.ShaderMaterial({
     vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
-    uniforms: { uSrc: u(new THREE.Vector4()), uPull: u(new THREE.Vector3()), uHead: u(new THREE.Vector3()), uTint: u(tintOf(col)), uCapture: u(new THREE.Matrix4()), uAnchor: u(new THREE.Matrix4()),
+    uniforms: { uSrc: u(new THREE.Vector4()), uPull: u(new THREE.Vector3()), uHead: u(new THREE.Vector3()), uGrain: u(0), uCapture: u(new THREE.Matrix4()), uAnchor: u(new THREE.Matrix4()),
       uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uSides: u(0), uFresh: u(1), uBall: u(0) },
     transparent: true, depthTest: false, depthWrite: false,
     blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,  // 預乘 alpha
@@ -1385,17 +1387,6 @@ function createCloud(photo, box, pullAt) {
   scene.add(points);
   cloud = { points, u: mat.uniforms, nx, ny, aspect, col, rnd, depth: null, form: 0, scatter: 0, collapseFrom: 0, born: performance.now() };
   placeCloud(box, pullAt);
-}
-
-/** 照片的主色：鮮豔的像素權重較高，再提亮到適合當光點 */
-function tintOf(col) {
-  const c = [0, 0, 0]; let w = 1e-6;
-  for (let i = 0; i < col.length; i += 3) {
-    const hi = Math.max(col[i], col[i + 1], col[i + 2]), k = (hi - Math.min(col[i], col[i + 1], col[i + 2])) ** 2 + 1;
-    w += k; for (let a = 0; a < 3; a++) c[a] += col[i + a] * k;
-  }
-  const top = Math.max(...c, 1e-6);
-  return new THREE.Vector3(...c.map(v => 0.15 + 0.85 * v / top));
 }
 
 /** 記下擷取瞬間的位置：照片原位置、以及場景在現實空間的錨點 */
@@ -1428,6 +1419,7 @@ function followHand(now) {
   u.uCapture.value.copy(camera.matrixWorld);
   u.uSrc.value.set(src0.x + (x - src0.x) * k, src0.y + (y - src0.y) * k, src0.z, src0.w);
   u.uBall.value = k;
+  u.uGrain.value = CFG.grains / (cloud.nx * cloud.ny);
   u.uPull.value.copy(cloud.pull0).multiplyScalar(1 - k);
 }
 /** 決定場景的位置與方向。dir：相機座標中的方向（0,0 為畫面正中央） */
@@ -1962,7 +1954,7 @@ glCanvas.addEventListener('click', e => {
   $('aiLog').hidden = false;
   $('aiLog').textContent = log.join('。');
  });
-for (const [id, key] of [['sRelief', 'relief'], ['sSize', 'size'], ['sDist', 'dist'], ['sSep', 'sep'], ['sShift', 'shift']]) {
+for (const [id, key] of [['sRelief', 'relief'], ['sSize', 'size'], ['sDist', 'dist'], ['sSep', 'sep'], ['sShift', 'shift'], ['sPinch', 'pinch']]) {
   $(id).value = settings[key];
   const show = () => { $(id).nextElementSibling.value = +settings[key].toFixed(3); };
   show();
