@@ -53,6 +53,8 @@
 <div id="bar" hidden>
   <button id="btnReset">收回粒子</button>
   <button id="btnCenter">抓取中央（免手勢）</button>
+  <button id="btnWalk">往前走 1 公尺</button>
+  <button id="btnStep"></button>
   <button id="btnMode"></button>
   <button id="btnGyro"></button>
   <button id="btnFull">全螢幕</button>
@@ -69,8 +71,10 @@
     <li>按下啟動，允許相機與動作感測，等畫面顯示「把照片對準中央框」再放進眼鏡。</li>
     <li><b>捏合抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.5 秒。</li>
     <li><b>雙手框選：</b>兩手只伸食指，指在照片對角，保持不動 1.5 秒或雙手捏合。</li>
+    <li><b>走進去：</b>展開後，右手捏住前進、左手捏住後退，或原地踏步。轉頭可以環顧四周。</li>
     <li><b>收回：</b>先把手放下，再舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
   </ol>
+  <p style="color:#ffc857">走進場景後幾乎看不到現實環境，請坐著或原地踏步，不要真的往前走。</p>
   <div class="row">
     <button class="primary" id="goAI">啟動（AI 景深）</button>
     <button id="goMock">啟動（Mock：用亮度當深度）</button>
@@ -101,6 +105,13 @@ const CFG = {
   grabBox: 0.56,          // 中央抓取框佔單眼畫面的比例
   expandMs: 1800,         // 飛散 → 聚合 → 展開的總時間
   collapseMs: 900,        // 收回動畫的時間
+  enterMs: 1800,          // 走進場景時，場景放大包住使用者的時間
+  walkSpeed: 0.9,         // 前進速度（公尺/秒），太快容易暈
+  walkMax: 5,             // 離起點最遠距離（公尺）
+  nearDist: 2.2,          // 走進去後，照片中最近的東西離起點多遠（公尺）
+  standOff: 0.8,          // 走到物體前多遠停下（公尺），避免穿過去後一片空
+  stepLen: 0.45,          // 踏一步前進多少（公尺）
+  stepAccel: 1.2,         // 踏步靈敏度（公尺/秒²），越小越敏感
   handInterval: 45,       // 手部偵測最短間隔（毫秒）
   handIntervalIdle: 130,  // 運算中 / 顯示成果時降頻，把算力讓給其他工作
   dwellMs: 1500,          // 框選靜止多久觸發
@@ -118,7 +129,7 @@ const video = $('video'), glCanvas = $('gl'), hudCanvas = $('hud'), hud = hudCan
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, gyro: 0.7, shift: 0 };
+const settings = { relief: 0.55, size: 1, sep: 0.064, gyro: 0.7, shift: 0, step: true };
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -158,7 +169,7 @@ const statusText = () => ({
   COUNTDOWN: '即將擷取，請保持頭部不動',
   COMPUTING: app.useAI ? 'AI 計算景深中' : '計算景深中',
   EXPAND: '展開中',
-  DONE: '3D 投影完成（' + app.resultMode + '）',
+  DONE: walk.inside ? '已走進場景' : '3D 投影完成（' + app.resultMode + '）',
   COLLAPSE: '粒子收回中',
 })[app.state];
 const hasCloud = () => ['COMPUTING', 'EXPAND', 'DONE'].includes(app.state);
@@ -172,7 +183,7 @@ function resetScan() {
   skipAI = null;
   app.box = app.dwellAnchor = app.lastOpen = null;
   app.grabStart = app.palmStart = 0;
-  if (cloud) { cloud.collapseFrom = cloud.form; setState('COLLAPSE'); }
+  if (cloud) { cloud.collapseFrom = cloud.form; walk.from = { imm: walk.imm, pos: walk.pos.clone() }; setState('COLLAPSE'); }
   else backToSearch();
 }
 function backToSearch() {
@@ -285,7 +296,7 @@ function analyseHand(lm, w, label, prev) {
 
 function detectHands(now) {
   const busy = !!cloud;
-  if (!hands.ready || video.readyState < 2 || now - hands.lastRun < (busy ? CFG.handIntervalIdle : CFG.handInterval)) return;
+  if (!hands.ready || video.readyState < 2 || now - hands.lastRun < (app.state === 'DONE' ? 80 : busy ? CFG.handIntervalIdle : CFG.handInterval)) return;
   hands.lastRun = now;
   let r;
   try { r = hands.landmarker.detectForVideo(video, now); }
@@ -316,7 +327,7 @@ function rightHand() {
 
 /** 由手勢驅動狀態機 */
 function updateGestures(now) {
-  if (hasCloud()) return updatePalmReset(now);
+  if (hasCloud()) { updateWalkHands(now); return updatePalmReset(now); }
   if (app.state !== 'SEARCH' && app.state !== 'FRAMING') return;
   if (now < app.cooldownUntil) return;
   if (updateFraming(now)) { app.grabStart = 0; return; }
@@ -379,6 +390,7 @@ function updateFraming(now) {
  */
 function updatePalmReset(now) {
   const open = hands.list.filter(h => h.palmOpen), pinching = hands.list.some(h => h.pinch);
+  if (pinching) { app.palmArmed = false; app.palmStart = 0; }   // 捏住走路後放開，不能誤判成收回
   if (!app.palmArmed) {
     if (open.length || pinching) app.palmClear = 0;
     else if (!app.palmClear) app.palmClear = now;
@@ -605,13 +617,19 @@ function estimateDepthAI(photo) {
  * 5.5 陀螺儀：轉頭時讓視角微微偏移
  *     以四元數計算相對角度，避免手機直立時尤拉角跳動（萬向鎖）
  * ===================================================================== */
-const gyro = { on: false, raw: null, smooth: null, base: null, yaw: 0, pitch: 0, last: 0 };
+const gyro = { on: false, raw: null, smooth: null, base: null, yaw: 0, pitch: 0, last: 0, level: null, full: null };
 
 /** 必須在點擊事件中「第一個」同步呼叫，iOS 才會跳出權限視窗 */
 async function enableGyro() {
   try {
     if (typeof DeviceOrientationEvent === 'undefined') throw new Error('不支援');
-    if (DeviceOrientationEvent.requestPermission && await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('未授權');
+    // iOS 的方向與加速度是兩個權限介面，要在同一次點擊內一起要求
+    const asks = [DeviceOrientationEvent.requestPermission?.(), window.DeviceMotionEvent?.requestPermission?.()];
+    const [ori, mot] = await Promise.allSettled(asks);
+    if (mot.status === 'fulfilled' && (mot.value ?? 'granted') === 'granted') {
+      removeEventListener('devicemotion', onMotion); addEventListener('devicemotion', onMotion);
+    }
+    if (ori.status !== 'fulfilled' || (ori.value ?? 'granted') !== 'granted') throw new Error('未授權');
     removeEventListener('deviceorientation', onOrientation);
     addEventListener('deviceorientation', onOrientation);
     gyro.on = true;
@@ -632,6 +650,7 @@ function recenterGyro() { gyro.base = gyro.smooth?.clone() || null; }
 function updateGyro(now) {
   const dt = Math.min(100, now - gyro.last); gyro.last = now;
   if (!gyro.on || !gyro.raw) {          // 沒有陀螺儀時改用緩慢擺動，仍能看出前後層次
+    gyro.full = null;
     gyro.yaw = Math.sin(now * 0.0007) * 0.09; gyro.pitch = Math.sin(now * 0.0005) * 0.035;
     return;
   }
@@ -642,11 +661,100 @@ function updateGyro(now) {
   gyro.smooth.slerp(q, 1 - Math.exp(-dt / tau));
   // 基準點以約 8 秒的速度跟過來：消除漂移，轉身後場景也會慢慢回到正前方
   if (!gyro.base) recenterGyro();
-  gyro.base.slerp(gyro.smooth, 1 - Math.exp(-dt / 8000));
-  const e = new THREE.Euler().setFromQuaternion(gyro.base.clone().invert().multiply(gyro.smooth), 'YXZ');
+  // 走進場景後固定方向，不再自動回正，才能自由環顧
+  if (walk.inside && gyro.level) gyro.base.slerp(gyro.level, 1 - Math.exp(-dt / 400));
+  else gyro.base.slerp(gyro.smooth, 1 - Math.exp(-dt / 8000));
+  gyro.full = gyro.base.clone().invert().multiply(gyro.smooth);
+  const e = new THREE.Euler().setFromQuaternion(gyro.full, 'YXZ');
   const soft = (v, max) => max * Math.tanh(v * settings.gyro / max);    // 柔性限制，不會突然卡住
   gyro.yaw = soft(e.y, 0.32); gyro.pitch = soft(e.x, 0.2);
 }
+
+/* =====================================================================
+ * 5.6 走進場景
+ *     網頁無法取得手機的真實位移，所以用捏合或原地踏步推動虛擬相機。
+ *     imm：0 = 站在外面看弧形畫面，1 = 場景以真實尺度包住使用者
+ * ===================================================================== */
+const walk = { inside: false, imm: 0, enterAt: 0, pos: null, speed: 0, dir: 0, seen: 0, armed: false, left: 0, from: null };
+
+function resetWalk() {
+  Object.assign(walk, { inside: false, imm: 0, speed: 0, dir: 0, armed: false, left: 0, from: null });
+  walk.pos.set(0, 0, 0);
+  step.last = 0;
+}
+function enterScene() {
+  if (walk.inside || app.state !== 'DONE') return;
+  walk.inside = true; walk.enterAt = performance.now();
+  app.since = walk.enterAt;             // 重新顯示提示文字幾秒
+  // 進場後以地平線為準：只保留基準的左右方向，抬頭低頭才會對應真實上下
+  if (gyro.base) {
+    const e = new THREE.Euler().setFromQuaternion(gyro.base, 'YXZ');
+    gyro.level = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), e.y);
+  }
+}
+
+/** 右手捏住 = 前進，左手捏住 = 後退；抓取照片的那次捏合要先放開才算 */
+function updateWalkHands(now) {
+  const right = rightHand(), pinched = hands.list.filter(h => h.pinch);
+  if (pinched.length) {
+    walk.seen = now;
+    if (!walk.armed || app.state !== 'DONE') { walk.armed = false; return; }
+    walk.dir = pinched.length === 2 ? 0 : pinched[0] === right ? 1 : -1;
+    if (walk.dir > 0) enterScene();
+  } else if (now - walk.seen > 220) { walk.dir = 0; walk.armed = true; }
+}
+
+/** 踏步偵測：找加速度的規律起伏，連續兩步才開始算，避免點頭誤觸 */
+const step = { base: 9.8, high: false, last: 0, at: 0 };
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x === null) return;
+  const mag = Math.hypot(a.x, a.y, a.z), now = performance.now(), r = e.rotationRate;
+  step.base += (mag - step.base) * (1 - Math.exp(-Math.min(200, now - step.at) / 1000));   // 約 1 秒的平均當作重力
+  step.at = now;
+  const v = mag - step.base;
+  if (v < CFG.stepAccel * 0.3) step.high = false;
+  if (step.high || v < CFG.stepAccel) return;
+  step.high = true;
+  if (!settings.step || app.state !== 'DONE') return;
+  if (r && Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0) > 90) return;   // 正在快速轉頭
+  const gap = now - step.last;
+  if (gap < 280) return;
+  step.last = now;
+  if (gap < 1100) { enterScene(); walk.left = Math.min(walk.left + CFG.stepLen, CFG.stepLen * 2); }
+}
+
+function updateWalk(dt, now) {
+  if (app.state === 'COLLAPSE' && walk.from) {      // 收回時平順退回起點
+    const k = 1 - smooth((now - app.since) / (CFG.collapseMs * 0.8));
+    walk.imm = walk.from.imm * k; walk.pos.copy(walk.from.pos).multiplyScalar(k);
+    return;
+  }
+  if (!walk.inside) return;
+  walk.imm = smooth((now - walk.enterAt) / CFG.enterMs);
+  if (now - hands.lastRun > 600) walk.dir = 0;      // 手部追蹤中斷就停下
+  // 緩慢加減速，減少暈眩
+  const want = walk.dir || (walk.left > 0 ? 1 : 0);
+  walk.speed += (want * CFG.walkSpeed - walk.speed) * (1 - Math.exp(-dt / 180));
+  if (Math.abs(walk.speed) < 0.005) return;
+  const d = walk.speed * dt / 1000;
+  if (!walk.dir) walk.left = Math.max(0, walk.left - Math.abs(d));
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion); f.y = 0;  // 往面對的方向走
+  if (f.lengthSq() < 1e-4) return;
+  walk.pos.addScaledVector(f.normalize(), d);
+  walk.pos.clampLength(0, walkLimit(Math.atan2(walk.pos.x, -walk.pos.z)));
+}
+
+/** 該方向最多能走多遠：不超過眼前物體前方 standOff 公尺；場景範圍外只能走 1 公尺 */
+function walkLimit(az) {
+  const { nx, columns, u } = cloud, x = az / (2 * u.uImm.value.y) + 0.5;
+  if (x < 0 || x > 1) return 1;
+  const c = Math.round(x * (nx - 1)), r = Math.round(nx * 0.05);
+  let d = 0;                            // 取附近最近的物體，並讓邊界平滑
+  for (let i = Math.max(0, c - r); i <= Math.min(nx - 1, c + r); i++) d = Math.max(d, columns[i]);
+  return clamp(1 / (d / CFG.nearDist + (1 - d) / farDist()) - CFG.standOff, 1, CFG.walkMax);
+}
+const farDist = () => 3 + settings.relief * 12;     // 最遠的東西離起點多遠（公尺）
 
 /* =====================================================================
  * 6. Three.js：左右分屏背景 + 粒子點雲
@@ -680,6 +788,7 @@ function initThree() {
   // 展開後的場景都在會聚面前方，所以會浮在鏡頭畫面前面
   camera.focus = FOCUS;
   stereo = new THREE.StereoCamera();
+  walk.pos = new THREE.Vector3();
 }
 
 function resize() {
@@ -697,7 +806,8 @@ const CLOUD_VERT = `
   uniform vec4 uSrc;        // 照片原位置：中心 x,y 與寬,高（公尺）
   uniform vec3 uPull;       // 從照片中心指向捏合點
   uniform vec3 uScene;      // 半角、場景高度、粒子間距
-  uniform float uForm, uScatter, uTime, uRelief, uPx, uSrcGap, uScan;
+  uniform vec4 uImm;         // 進場程度、水平半角、垂直半角、最遠距離
+  uniform float uForm, uScatter, uTime, uRelief, uPx, uSrcGap, uScan, uGrid;
   varying vec3 vColor; varying float vGlow;
   const float DIST = ${SCENE.dist.toFixed(3)}, RADIUS = ${SCENE.radius.toFixed(3)}, FOCUS = ${FOCUS.toFixed(3)};
   void main() {
@@ -720,6 +830,13 @@ const CLOUD_VERT = `
     vec3 breathe = vec3(sin(t * 0.7 + aRnd.x * 6.3), sin(t * 0.9 + aRnd.y * 6.3), sin(t * 0.6 + aRnd.z * 6.3));
     dst += edge * (dir * (0.03 + 0.11 * aRnd.w) + vec3(c * 0.10, 0.0) + breathe * 0.022) + breathe * 0.0012;
 
+    // 走進去：依深度換算成真實距離，粒子散佈在使用者四周的球面方向上
+    float far = 1.0 / mix(1.0 / uImm.w, 1.0 / ${CFG.nearDist.toFixed(2)}, aDepth);
+    float az = c.x * 2.0 * uImm.y, el = c.y * 2.0 * uImm.z;
+    vec3 world = vec3(sin(az) * cos(el), sin(el), -cos(az) * cos(el)) * far;
+    world += (edge * (dir * (0.02 + 0.10 * aRnd.w) + breathe * 0.02) + breathe * 0.0015) * far;
+    dst = mix(dst, world, uImm.x);
+
     // 每顆粒子出發時間不同，聚合時才有流動感
     float f = clamp(uForm * 1.35 - aRnd.y * 0.35, 0.0, 1.0);
     f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
@@ -732,12 +849,15 @@ const CLOUD_VERT = `
 
     vec4 mv = viewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
-    float gap = mix(uSrcGap, uScene.z, f);
+    float gap = mix(uSrcGap, mix(uScene.z, 2.0 * uImm.y * far / uGrid, uImm.x), f);
     float loose = clamp(uScatter * 1.4, 0.0, 1.0);
     // 聚合時粒子互相重疊成完整影像，飛散與邊緣則縮小成顆粒
     float size = gap * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
     size *= step(edge * f * 0.62, aRnd.z + 0.02);       // 邊緣隨機抽掉粒子，形成顆粒感
-    gl_PointSize = size <= 0.0 ? 0.0 : max(1.5, size * uPx / -mv.z);
+    // 走近時粒子變大；貼到眼前就縮小消失，像穿過光點
+    float near = mix(1.0, smoothstep(0.15, 0.7, -mv.z), uImm.x * f);
+    size *= near;
+    gl_PointSize = size <= 0.0 ? 0.0 : clamp(size * uPx / max(-mv.z, 0.05), 1.5, uPx * 0.12);
 
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
     float twinkle = step(0.94, aRnd.x) * (0.5 + 0.5 * sin(t * 2.4));
@@ -782,7 +902,7 @@ function createCloud(photo, box, pullAt) {
   const mat = new THREE.ShaderMaterial({
     vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
     uniforms: { uSrc: u(new THREE.Vector4()), uPull: u(new THREE.Vector3()), uScene: u(new THREE.Vector3()),
-      uForm: u(0), uScatter: u(0), uTime: u(0), uRelief: u(0), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1) },
+      uForm: u(0), uScatter: u(0), uTime: u(0), uRelief: u(0), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uGrid: u(nx), uImm: u(new THREE.Vector4(0, 1, 1, 8)) },
     transparent: true, depthTest: false, depthWrite: false,
     blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,  // 預乘 alpha
   });
@@ -813,11 +933,20 @@ function layoutCloud() {
   const len = 2 * arc * SCENE.radius;
   u.uScene.value.set(arc, len / cloud.aspect, len / nx);
   u.uPx.value = view.H * view.dpr / (2 * halfH);
+  // 進場後的包覆角度：橫向約 ±52°，直幅照片則限制上下 ±45°
+  const az = Math.min(0.9, 0.78 * cloud.aspect);
+  u.uImm.value.y = az; u.uImm.value.z = az / cloud.aspect;
 }
 
 /** 寫入深度，並由遠到近排好繪製順序，讓近處粒子正確蓋住遠處粒子 */
 function setCloudDepth(depth) {
-  const geo = cloud.points.geometry;
+  const { nx, ny } = cloud, geo = cloud.points.geometry;
+  // 每一直行在視線高度附近的代表深度，用來判斷走多遠該停
+  cloud.columns = Float32Array.from({ length: nx }, (_, x) => {
+    const v = [];
+    for (let y = Math.floor(ny * 0.3); y < ny * 0.7; y++) v.push(depth[y * nx + x]);
+    return v.sort((a, b) => a - b)[Math.floor(v.length * 0.6)];
+  });
   geo.attributes.aDepth.array.set(depth);
   geo.attributes.aDepth.needsUpdate = true;
   const order = Uint32Array.from(depth, (_, i) => i).sort((a, b) => depth[a] - depth[b]);
@@ -825,6 +954,7 @@ function setCloudDepth(depth) {
 }
 
 function clearCloud() {
+  resetWalk();
   if (!cloud) return;
   scene.remove(cloud.points);
   cloud.points.geometry.dispose(); cloud.points.material.dispose();
@@ -838,6 +968,7 @@ function animateCloud(now) {
   const { u } = cloud, t = now - app.since;
   u.uTime.value = (now - cloud.born) / 1000;
   u.uRelief.value = settings.relief;
+  u.uImm.value.x = walk.imm; u.uImm.value.w = farDist();
   u.uAlpha.value = 1;
   const HOVER = 0.42;                                           // 等待深度時的鬆散程度
   if (app.state === 'COMPUTING') {
@@ -866,16 +997,24 @@ function renderGL(now) {
   const { W, H, eyeW } = view, s = coverScale();
   if (video.videoWidth) bgMat.uniforms.scale.value.set(eyeW / (video.videoWidth * s), H / (video.videoHeight * s));
   // 展開時把現實背景調暗，讓粒子更明亮
-  const dim = { COMPUTING: 0.6, EXPAND: 0.35, DONE: 0.35 }[app.state] ?? 1;
+  const dim = { COMPUTING: 0.6, EXPAND: 0.35, DONE: walk.inside ? 0.08 : 0.35 }[app.state] ?? 1;
   bgMat.uniforms.dim.value += (dim - bgMat.uniforms.dim.value) * 0.08;
 
-  if (cloud) animateCloud(now);
+  const dt = Math.min(100, now - gyro.last);
   updateGyro(now);
+  updateWalk(dt, now);
+  if (cloud) animateCloud(now);
   // 轉頭：相機旋轉一部分並側移，近處粒子移動較多而產生前後層次。
   // 乘上展開程度，擷取瞬間粒子才會和鏡頭裡的照片對齊。
   const k = cloud ? smooth(cloud.form) : 0;
   camera.position.set(-Math.sin(gyro.yaw) * 0.55 * k, Math.sin(gyro.pitch) * 0.55 * k, 0);
   camera.rotation.set(gyro.pitch * 0.45 * k, gyro.yaw * 0.45 * k, 0, 'YXZ');
+  if (walk.imm > 0) {                   // 走進去後改為 1:1 轉頭，位置由走路決定
+    camera.position.multiplyScalar(1 - walk.imm).add(walk.pos);
+    camera.quaternion.slerp(gyro.full || new THREE.Quaternion(), walk.imm);
+  }
+  // 會聚距離隨進場推遠，遠景才不會讓兩眼往外張
+  camera.focus = 1 / ((1 - walk.imm) / FOCUS + walk.imm / 20);
   camera.updateMatrixWorld();
   stereo.eyeSep = settings.sep;
   stereo.update(camera);
@@ -967,7 +1106,7 @@ function drawEyeHud(now) {
   hud.globalAlpha = app.state === 'DONE' ? 1 - smooth((now - app.since - 4000) / 800) : 1;
   pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
   const sub = app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
-    || (app.state === 'DONE' ? '舉起手掌靜止 1.5 秒，或點螢幕角落收回' : '');
+    || (app.state === 'DONE' ? (walk.inside ? '右手捏住前進，左手捏住後退' : '右手捏住或原地踏步，走進場景') : '');
   if (sub) pill(sub, W / 2, H * 0.87, u * 3.6, W * .8);
   hud.globalAlpha = 1;
   if (DEBUG) text(`${fps.toFixed(0)} fps｜手部 ${hands.ms.toFixed(0)} ms｜${cloud ? cloud.nx + '×' + cloud.ny : ''}`, W / 2, H * 0.95, u * 3, '#9fb3bd');
@@ -1051,6 +1190,13 @@ $('btnCenter').onclick = () => {
 };
 function updateGyroButton() { $('btnGyro').textContent = gyro.on ? '陀螺儀：開' : '開啟陀螺儀'; }
 updateGyroButton();
+function updateStepButton() { $('btnStep').textContent = '踏步前進：' + (settings.step ? '開' : '關'); }
+updateStepButton();
+$('btnStep').onclick = () => {
+  settings.step = !settings.step; updateStepButton();
+  try { localStorage.setItem('vrg3d-v2', JSON.stringify(settings)); } catch {}
+};
+$('btnWalk').onclick = () => { if (app.state === 'DONE') { enterScene(); walk.left = 1; } };
 $('btnGyro').onclick = () => {
   if (gyro.on) { gyro.on = false; gyro.raw = gyro.smooth = null; removeEventListener('deviceorientation', onOrientation); updateGyroButton(); }
   else enableGyro();
@@ -1076,7 +1222,7 @@ addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', resize);
 
 if (!isSecureContext) $('startMsg').textContent = '目前不是 HTTPS 連線，瀏覽器會封鎖相機。請改用 https:// 網址（例如 GitHub Pages）。';
-if (DEBUG) window.__vrg = { app, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
+if (DEBUG) window.__vrg = { app, walk, step, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
 </script>
 </body>
 </html>
