@@ -812,6 +812,7 @@ function feedPose(rp, rq, status, now) {
 function setGain(g) {
   if (!stab.p) return;
   stab.gain = clamp(g, 0.3, 12);
+  if (!cloud) { stab.off.set(0, 0, 0); stab.out.copy(stab.p).multiplyScalar(stab.gain); world.pos.copy(stab.out); return; }   // 還沒有場景，直接換算
   stab.off.copy(stab.out).sub(stab.p.clone().multiplyScalar(stab.gain).applyAxisAngle(new THREE.Vector3(0, 1, 0), stab.yaw));
 }
 /** 正在走動：這時手勢與螢幕角落容易誤觸，先不接受收回 */
@@ -1488,16 +1489,21 @@ function drawEyeHud(now) {
 
   // 狀態文字放在中央偏上，避開鏡片邊緣看不清楚的區域
   // 完成 4 秒後淡出，讓畫面只剩粒子場景
-  const alert = app.state !== 'DONE' ? '' : calib.from ? `校正中：走 1 公尺後，再按一次「校正走動」`
-    : world.on && world.status !== 'NORMAL' ? '定位不穩，場景可能跟著移動。請放慢，看向有紋理的地方'
+  const shaky = world.on && world.status !== 'NORMAL';
+  const alert = calib.from ? (shaky ? '定位不穩，請看向有花紋的地方' : `目前量到 ${calibDist().toFixed(2)} 公尺`)
+    : now < calib.until ? calib.msg
+    : shaky && app.state === 'SEARCH' && world.ready() ? '定位不穩，請看向有花紋的地方'
+    : app.state !== 'DONE' ? ''
+    : shaky ? '定位不穩，場景可能跟著移動。請放慢，看向有紋理的地方'
     : walkedOut() ? '已走到場景背後，請往回走' : '';
   hud.globalAlpha = app.state === 'DONE' && !alert ? 1 - smooth((now - app.since - 4000) / 800) : 1;
-  if (!alert) pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
+  if (calib.from) pill('校正中：直走 1 公尺，再輕觸螢幕', W / 2, H * 0.13, u * 4.6, W * .8);
+  else if (!alert || app.state !== 'DONE') pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
   const sub = alert || (cloud?.held?.lost ? '看不到手，請把手放回畫面' : '') || app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
     || (app.state === 'DONE' ? (world.on ? '慢慢走進去，或舉起手掌收回' : '無法空間定位：右手捏住或原地踏步前進') : '');
   if (sub) pill(sub, W / 2, H * 0.87, u * 3.6, W * .8);
   hud.globalAlpha = 1;
-  if (DEBUG) text(`${fps.toFixed(0)} fps｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}｜已走 ${walked().toFixed(2)}m｜${ai.way ? AI_WAYS[ai.way].name : '-'}`, W / 2, H * 0.95, u * 2.8, '#9fb3bd');
+  if (DEBUG) text(`${fps.toFixed(0)} fps｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}${cloud ? `｜已走 ${walked().toFixed(2)}m` : ''}｜${ai.way ? AI_WAYS[ai.way].name : '-'}`, W / 2, H * 0.95, u * 2.8, '#9fb3bd');
 }
 
 function text(s, x, y, size, color) {
@@ -1588,16 +1594,25 @@ $('btnCenter').onclick = () => {
 };
 function updateGyroButton() { $('btnGyro').textContent = gyro.on ? '陀螺儀：開' : '開啟陀螺儀'; }
 updateGyroButton();
-// 校正走動：按一下 → 實際走 1 公尺 → 再按一下，用量到的距離換算比例
-const calib = { from: null };
+// 校正走動：按一下 → 實際走 1 公尺 → 輕觸螢幕（或再按一下），用量到的距離換算比例。有沒有場景都可以做
+const calib = { from: null, msg: '', until: 0 };
+const calibDist = () => Math.hypot(stab.out.x - calib.from.x, stab.out.z - calib.from.z);
+function calibSay(msg) { calib.msg = msg; calib.until = performance.now() + 5000; }
+function stopCalib(msg) { calib.from = null; $('btnCalib').textContent = '校正走動'; $('bar').hidden = true; if (msg) calibSay(msg); }
+function finishCalib() {
+  const d = calibDist();
+  if (world.status !== 'NORMAL') return stopCalib('定位不穩，校正取消。請看向有花紋的地方再試');
+  if (d < 0.1) return stopCalib('幾乎沒有偵測到移動，校正取消');
+  setGain(stab.gain / d);
+  if (cloud) { cloud.stand.copy(stab.out); placeAnchor(); }       // 校正後把場景放回眼前
+  stopCalib(`校正完成（引擎量到 ${d.toFixed(2)} 公尺，已修正為 1 公尺）`);
+}
 $('btnCalib').onclick = () => {
   if (!world.on || !stab.p) return;
-  if (!calib.from) { calib.from = stab.out.clone(); $('btnCalib').textContent = '走 1 公尺後按這裡'; $('bar').hidden = true; return; }
-  const d = Math.hypot(stab.out.x - calib.from.x, stab.out.z - calib.from.z);
-  calib.from = null; $('btnCalib').textContent = '校正走動';
-  if (d < 0.03) { app.note = '沒有偵測到移動，請先重設空間定位'; return; }
-  setGain(stab.gain / d); app.note = '';
-  if (cloud) { cloud.stand.copy(stab.out); placeAnchor(); }       // 校正後把場景放回眼前
+  if (calib.from) return finishCalib();
+  $('bar').hidden = true;
+  if (world.status !== 'NORMAL') return calibSay('定位不穩，請先看向有花紋的地方再校正');
+  calib.from = stab.out.clone(); $('btnCalib').textContent = '走 1 公尺後按這裡';
 };
 
 function updateLiteButton() { $('btnLite').textContent = '流暢模式：' + (settings.lite ? '開' : '關'); }
@@ -1626,7 +1641,7 @@ $('btnRecenter').onclick = () => {
   if (!world.on) return;
   app.jobId++; backToSearch();
   world.status = ''; world.firstAt = performance.now();
-  stab.p = null; stab.gain = 1; calib.from = null;
+  stab.p = null; stab.gain = 1; stopCalib();
   window.XR8.XrController.recenter();
 };
 /** 依模式只顯示用得到的按鈕 */
@@ -1644,11 +1659,12 @@ $('btnMode').onclick = () => {
 };
 $('btnClose').onclick = () => { $('bar').hidden = true; };
 glCanvas.addEventListener('click', e => {
+  if (calib.from) return finishCalib();
   // 粒子出現時點四個角落 = 收回；點其他地方 = 開關工具列
   const cx = Math.min(e.clientX, innerWidth - e.clientX) / innerWidth, cy = Math.min(e.clientY, innerHeight - e.clientY) / innerHeight;
   if (hasCloud() && cx < 0.15 && cy < 0.3) { if (!isMoving()) resetScan('點角落'); return; }
   $('bar').hidden = !$('bar').hidden;
-  const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、已走 ${walked().toFixed(2)} 公尺、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
+  const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、${cloud ? `已走 ${walked().toFixed(2)} 公尺` : '尚未展開場景'}、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
   if (crashed) log.push('上次看場景時頁面被系統關閉，已自動開啟流暢模式');
   if (diag.lost) log.push(`顯示晶片重置 ${diag.lost} 次`);
   if (ai.errors.length) log.push('AI 錯誤紀錄：' + ai.errors.join('；') + '（切到 Mock 再切回 AI 可重試）');
