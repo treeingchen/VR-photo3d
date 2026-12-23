@@ -89,6 +89,7 @@
     <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉動鏡頭選位置，<b>放開手指</b>場景就在那裡展開。</li>
     <li><b>走進去：</b>場景固定在真實空間，往前走一小步就進到裡面，也可以左右走、蹲下看。</li>
     <li><b>換位置：</b>場景展開後握拳 1 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
+    <li><b>校正走動：</b>場景會跟著你走時使用。單手<b>比 V</b> 停 1 秒，直走 1 公尺停下，再比一次 V。</li>
     <li><b>收回：</b>舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
   </ol>
   <p style="color:#ffc857">粒子會遮住部分視線。請慢慢走、避開樓梯與家具，最好有人在旁邊看著。</p>
@@ -155,6 +156,7 @@ const CFG = {
   countStepMs: 600,       // 倒數每一拍的長度
   lostMs: 4000,           // 捏著照片時手離開畫面多久，就視為放開
 fistMs: 900,            // 握拳多久抓起場景
+  veeMs: 1000,            // 比 V 多久開始或完成校正走動
   stillAccel: 0.15,       // 加速度低於這個值（m/s²）視為手機靜止
   palmMs: 1500,           // 張開手掌靜止多久收回
   palmMove: 0.05,         // 手掌靜止容許的位移（佔畫面比例）
@@ -198,6 +200,7 @@ const app = {
   box: null,             // 目前選取框（影片正規化座標 0~1：x0,y0,x1,y1）
   dwellAnchor: null, dwellStart: 0,
   lastOpen: null,        // 捏合前最後一次的食指框，避免捏合動作讓框變形
+  veeStart: 0, veeLast: 0, veeAt: null, veeFrom: null, veeArmed: true,   // 比 V 計時與位置
   fistStart: 0, fistLast: 0, fistAt: null,   // 握拳計時與位置
   grabStart: 0, grabLast: 0, grabAt: null,   // 單手捏合計時與位置
   needRelease: false,    // 收回後要先放開捏合，才能再次抓取
@@ -334,6 +337,8 @@ function analyseHand(lm, w, label, prev) {
   const pinch = !fist && gap < (prev?.pinch ? CFG.pinchOff : settings.pinch);
   // 只伸食指（容許另一指沒收好）：用於雙手框選，也避免拿著照片的手被當成框選
   const point = straight[0] && !pinch && straight.slice(1).filter(Boolean).length <= 1;
+  // 比 V：食指與中指伸直並張開，另外兩指收起
+  const vee = straight[0] && straight[1] && reach[2] < 1.08 && reach[3] < 1.08 && !pinch && d2(8, 12) / palm > 0.28 && lm[8].y < lm[5].y && lm[12].y < lm[9].y;
   const palmOpen = straight.every(Boolean) && gap > CFG.pinchOff + 0.04;
   // 食指指尖平滑：移動快時跟得緊，靜止時抑制抖動
   let tip = { x: lm[8].x, y: lm[8].y };
@@ -343,13 +348,13 @@ function analyseHand(lm, w, label, prev) {
   }
   // 收回用的手掌要直立且夠大，排除走路時背景被誤認成手
   const upright = lm[9].y < lm[0].y - 0.05 && palm > 0.1;
-  return { lm, tip, label, pinch, fist, point, palmOpen, upright, palm,
+  return { lm, tip, label, pinch, fist, point, palmOpen, upright, palm, vee,
     pinchAt: { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 }, center: { x: lm[9].x, y: lm[9].y } };
 }
 
 function detectHands(now) {
   const busy = !!cloud;
-  if (!hands.ready || video.readyState < 2 || now - hands.lastRun < (cloud?.held ? CFG.handInterval : app.state === 'DONE' ? (!world.on ? 80 : isMoving() ? 500 : 160) : busy ? CFG.handIntervalIdle : CFG.handInterval)) return;
+  if (!hands.ready || video.readyState < 2 || now - hands.lastRun < (cloud?.held ? CFG.handInterval : app.state === 'DONE' ? (!world.on ? 80 : isMoving() && !calib.from ? 500 : 160) : busy ? CFG.handIntervalIdle : CFG.handInterval)) return;
   hands.lastRun = now;
   let r;
   try { r = hands.landmarker.detectForVideo(video, now); }
@@ -381,6 +386,7 @@ function rightHand() {
 /** 由手勢驅動狀態機 */
 function updateGestures(now) {
   if (cloud?.held && hasCloud()) return updateHeld(now);
+  if (updateVee(now)) return;
   if (app.state === 'DONE' && updateFist(now)) return;
   if (hasCloud()) { if (!world.on) updateWalkHands(now); return updatePalmReset(now); }
   if (app.state !== 'SEARCH' && app.state !== 'FRAMING') return;
@@ -460,6 +466,20 @@ function updatePalmReset(now) {
   else if (now - app.palmStart >= CFG.palmMs) resetScan('張掌');
 }
 
+/** 比 V 停住 1 秒：開始校正走動；走 1 公尺停下後再比一次：完成。校正途中不接受其他手勢 */
+function updateVee(now) {
+  const h = !['SEARCH', 'DONE'].includes(app.state) || isMoving() ? null : hands.list.find(h => h.vee && h.palm > 0.1 && h.score > 0.8);
+  if (!h) {
+    if (now - app.veeLast > 300) { app.veeStart = 0; app.veeArmed = true; }      // 手要先放下，下一次才算數
+    return !!calib.from || !!app.veeStart;
+  }
+  app.veeLast = now; app.veeAt = h.center;
+  app.palmStart = app.fistStart = app.grabStart = 0; app.palmArmed = false;
+  if (!app.veeArmed) return true;
+  if (!app.veeStart || Math.hypot(h.center.x - app.veeFrom.x, h.center.y - app.veeFrom.y) > 0.12) { app.veeStart = now; app.veeFrom = h.center; }
+  if (now - app.veeStart >= CFG.veeMs) { app.veeStart = 0; app.veeArmed = false; toggleCalib(); }
+  return true;
+}
 /** 場景展開後握拳 1 秒：把整個場景收成一顆光點握在手裡，張開手才在新位置展開 */
 function updateFist(now) {
   const h = isMoving() ? null : hands.list.find(h => h.fist && h.palm > 0.12 && h.score > 0.8);   // 走動時不接受，避免誤觸
@@ -1012,18 +1032,34 @@ const stab = { p: null, q: null, t: 0, off: null, yaw: 0, out: null, limited: fa
 /* 用動作感測器判斷手機是否真的靜止。走路、彎腰一定會產生加速度；
  * 感測器說沒動、定位卻說在移動，就是定位漂移，可以放心扣掉。沒有感測器資料時一律照引擎的位置走。 */
 const imu = {
-  at: 0, level: 9, base: 9.8, since: 0,
+  peak: false, high: false, at: 0, level: 9, base: 9.8, since: 0,
   feed(e, now) {
     const a = e.acceleration, g = e.accelerationIncludingGravity, dt = clamp(now - this.at, 1, 200);
     let v;
     if (a && a.x !== null && a.x !== undefined) v = Math.hypot(a.x, a.y, a.z);
     else if (g && g.x !== null) { const m = Math.hypot(g.x, g.y, g.z); this.base += (m - this.base) * (1 - Math.exp(-dt / 1000)); v = Math.abs(m - this.base) * 1.5; }
     else return;
+    if (v > 0.9 && !this.high) this.peak = true;                                    // 每踏一步會有一次高峰
+    this.high = v > 0.9 || (this.high && v > 0.4);
     this.level = Math.max(v, this.level * Math.exp(-dt / 400)); this.at = now;      // 保留最近的峰值，兩步之間不會被當成靜止
     if (this.level > CFG.stillAccel) this.since = 0; else if (!this.since) this.since = now;
   },
   still(now) { return now - this.at < 250 && this.since > 0 && now - this.since > 300; },
 };
+/* 走了好幾步、定位量到的距離卻很短：場景會看起來跟著人走，提示使用者校正 */
+const stride = { n: 0, at: 0, from: null, told: -1e9 };
+function watchStride(now) {
+  if (now - stride.at > 1500) stride.n = 0;
+  if (imu.peak && now - stride.at > 300) {
+    if (!stride.n++) stride.from = stab.out.clone();
+    stride.at = now;
+  }
+  imu.peak = false;
+  if (stride.n < 7) return;
+  const d = Math.hypot(stab.out.x - stride.from.x, stab.out.z - stride.from.z);
+  stride.n = 0;
+  if (d / 6 < 0.2 && app.state === 'DONE' && !calib.from && now - stride.told > 60000) { stride.told = now; calibSay('走動距離偏短，場景會跟著你。請單手比 V 校正'); }
+}
 const diag = { drift: 0, grabs: 0, jumps: 0, limited: 0, resets: [], lost: 0 };       // 除錯紀錄：?debug 與面板會顯示
 const yawOf = q => {
   const f = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
@@ -1053,6 +1089,7 @@ function feedPose(rp, rq, status, now) {
   // 站著不動時平滑抑制抖動，走動時緊跟，不會有拖曳感
   const a = clamp(0.3 + target.distanceTo(stab.out) * 14, 0.3, 1);
   stab.out.lerp(target, 1 - (1 - a) ** (dt * 60));
+  watchStride(now);
   world.speed += (stab.out.distanceTo(before) / dt - world.speed) * Math.min(1, dt * 6);
   world.pos.copy(stab.out);
   world.quat.setFromAxisAngle(Y, stab.yaw).multiply(q);
@@ -1768,6 +1805,7 @@ function drawEyeHud(now) {
   };
   if (app.state === 'SEARCH' && app.grabStart) ring(app.grabAt, (now - app.grabStart) / CFG.grabMs, warn);
   if (app.state === 'DONE' && app.fistStart) ring(app.fistAt, (now - app.fistStart) / CFG.fistMs, warn);
+  if (app.veeStart) ring(app.veeAt, (now - app.veeStart) / CFG.veeMs, warn);
   if (hasCloud() && app.palmStart && now - app.palmStart > 250) ring(app.palmAnchor, (now - app.palmStart) / CFG.palmMs, '#ff8a8a');
 
   // 選取框
@@ -1798,7 +1836,7 @@ function drawEyeHud(now) {
     : walkedOut() ? '已走到場景背後，請往回走'
     : fill.busy || now < fill.until ? fill.note : '';
   hud.globalAlpha = app.state === 'DONE' && !alert ? 1 - smooth((now - app.since - 4000) / 800) : 1;
-  if (calib.from) pill('校正中：直走 1 公尺，再輕觸螢幕', W / 2, H * 0.13, u * 4.6, W * .8);
+  if (calib.from) pill('校正中：直走 1 公尺，停下再比 V', W / 2, H * 0.13, u * 4.6, W * .8);
   else if (!alert || app.state !== 'DONE') pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
   const sub = alert || (cloud?.held?.lost ? '看不到手，請把手放回畫面' : '') || app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
     || (app.state === 'DONE' ? (world.on ? '走進去看看。握拳可移動場景，張掌收回' : '無法空間定位：右手捏住或原地踏步前進') : '');
@@ -1910,13 +1948,14 @@ function finishCalib() {
   if (cloud) { cloud.stand.copy(stab.out); placeAnchor(); }       // 校正後把場景放回眼前
   stopCalib(`校正完成（引擎量到 ${d.toFixed(2)} 公尺，已修正為 1 公尺）`);
 }
-$('btnCalib').onclick = () => {
-  if (!world.on || !stab.p) return;
+$('btnCalib').onclick = toggleCalib;
+function toggleCalib() {
+  if (!world.on || !stab.p) return calibSay('目前無法空間定位，偵測不到走動，不能校正');
   if (calib.from) return finishCalib();
   $('bar').hidden = true;
   if (world.status !== 'NORMAL') return calibSay('定位不穩，請先看向有花紋的地方再校正');
   calib.from = stab.out.clone(); $('btnCalib').textContent = '走 1 公尺後按這裡';
-};
+}
 
 const saveSettings = () => { try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {} };
 function setQuality(q) {                                      // 解析度立即生效，粒子數從下一次抓取開始
