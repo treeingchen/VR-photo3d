@@ -60,7 +60,7 @@
   <div id="sliders">
     <label>景深 <input id="sRelief" type="range" min="0" max="1.2" step="0.02"><output></output></label>
     <label>場景大小 <input id="sSize" type="range" min="0.6" max="1.6" step="0.02"><output></output></label>
-    <label>場景距離 <input id="sDist" type="range" min="0" max="3" step="0.1"><output></output></label>
+    <label>場景距離 <input id="sDist" type="range" min="-1" max="3" step="0.1"><output></output></label>
     <label>雙眼視差 <input id="sSep" type="range" min="0" max="0.12" step="0.002"><output></output></label>
     <label>畫面內移 <input id="sShift" type="range" min="0" max="0.25" step="0.005"><output></output></label>
     <label>捏合靈敏度 <input id="sPinch" type="range" min="0.12" max="0.4" step="0.01"><output></output></label>
@@ -88,8 +88,8 @@
     <li>清出至少 2～3 公尺的空間，站好後按啟動，允許相機與動作感測。</li>
     <li>照提示拿著手機<b>慢慢前後左右移動</b>，讓它認識空間，再放進眼鏡。</li>
     <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.7 秒。</li>
-    <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉動鏡頭選位置，<b>放開手指</b>場景就在那裡展開。</li>
-    <li><b>走進去：</b>場景固定在真實空間，往前走一小步就進到裡面，也可以左右走、蹲下看。</li>
+    <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉頭選方向，<b>放開手指</b>場景就在眼前展開。</li>
+    <li><b>走進去：</b>場景會直接在眼前展開、占滿視野，並固定在真實空間。可以前後左右走、蹲下看。</li>
     <li><b>換位置：</b>場景展開後握拳 1 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
     <li><b>圖卡（建議）：</b>先列印 <a href="card.pdf" target="_blank" style="color:#37d6b0">固定場景用的圖卡</a>（A4、實際大小 100%），貼在場景旁的牆上或地上。看到圖卡時會自動固定場景並校正走動。</li>
     <li><b>校正走動：</b>沒有圖卡、場景會跟著你走時使用。單手<b>比 V</b> 停 1 秒，直走 1 公尺停下，再比一次 V。</li>
@@ -173,7 +173,7 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'ultra', fill: false, pinch: 0.24, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -182,6 +182,8 @@ try {
   Object.assign(settings, v2, v3);
   if (!v3.ultra && settings.quality === 'high') settings.quality = 'ultra';   // 舊的最高畫質升級一次，之後尊重使用者的選擇
   settings.ultra = true;
+  if (!v3.front) settings.dist = -0.2;               // 場景改為直接在眼前展開，舊的距離設定更新一次
+  settings.front = true;
   if (!CFG.quality[settings.quality]) settings.quality = 'high';
 } catch {}
 
@@ -519,7 +521,7 @@ function releaseHeld(stay) {
   cloud.held = null;
   cloud.from = cloud.scatter = 0;
   app.palmArmed = false; app.palmClear = app.palmStart = 0;     // 放開後手是張開的，不能誤判成收回
-  if (!stay) { resetWalk(); placeStand(camAt(held.sx, held.sy)); }   // 場景朝手指所指的方向展開
+  if (!stay) { resetWalk(); placeStand([0, 0]); }               // 在視線正前方展開，不必再轉頭找
   if (app.state === 'HELD') { buildScene(); setState('EXPAND', app.note); }
 }
 
@@ -1728,7 +1730,7 @@ function placeStand([dx, dy]) {
   cloud.eye = p.y > 0.7 && p.y < 2.3 ? p.y : CFG.eyeHeight;     // 眼睛離地高度；估計值不合理時用預設值
   placeAnchor();
 }
-/** 照片的「拍攝點」放在使用者前方 dist 公尺：先看到場景立在房間裡，再走進去 */
+/** 照片的「拍攝點」放在使用者前方 dist 公尺；負值表示一開始就站在場景裡面，場景占滿視野 */
 function placeAnchor() {
   const { stand: p, yaw, eye } = cloud, d = settings.dist;
   cloud.u.uAnchor.value.makeRotationY(yaw).setPosition(p.x - Math.sin(yaw) * d, p.y - eye, p.z - Math.cos(yaw) * d);
