@@ -35,7 +35,9 @@
 
   #bar { position: fixed; z-index: 5; left: 0; right: 0; bottom: 0; background: rgba(8,14,18,.88);
     padding: 10px max(14px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
-    display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+    display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
+    max-height: 46%; overflow: auto; touch-action: pan-y; }
+  #bar button { padding: 4px 10px; min-height: 36px; font-size: 14px; }
   #bar label { font-size: 13px; display: flex; align-items: center; gap: 6px; }
   #bar input { width: 110px; accent-color: #35d6b4; }
   #rotate { position: fixed; inset: 0; z-index: 8; background: rgba(0,0,0,.85); display: none;
@@ -53,6 +55,7 @@
 <div id="bar" hidden>
   <button id="btnReset">收回粒子</button>
   <button id="btnCenter">抓取中央（免手勢）</button>
+  <div id="aiLog" style="flex-basis:100%;font-size:12px;color:#ffb86b;user-select:text;-webkit-user-select:text" hidden></div>
   <button id="btnRecenter">重設空間定位</button>
   <button id="btnWalk">往前走 1 公尺</button>
   <button id="btnStep"></button>
@@ -99,11 +102,12 @@ const URLS = {
   handModel: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
   xr: CDN + '@8thwall/engine-binary@1.0.0/dist/xr.js',   // 空間定位（iPhone / Android 皆可）
   transformers: CDN + '@huggingface/transformers@3.8.1',
+  transformersLite: CDN + '@xenova/transformers@2.17.2',   // 記憶體需求約一半的舊版引擎，iPhone 優先使用
 };
 const CFG = {
   depthModel: 'Xenova/depth-anything-small-hf',
   depthInput: 308,        // 模型輸入邊長，須為 14 的倍數。518 較細緻但慢很多，252 更快
-  aiTimeout: 120000,      // AI 超過此時間（毫秒）就自動改用亮度深度
+  aiTimeout: 300000,      // AI 超過此時間（毫秒）就自動改用亮度深度
   captureMax: 768,        // 擷取圖片的最長邊
   particles: 150 * 150,   // 粒子總數，依照片比例分配長寬；手機太慢可改 120 * 120
   grabMs: 500,            // 右手捏合多久觸發抓取
@@ -463,7 +467,7 @@ async function captureAndProject(box, pullAt) {
       ]);
     } catch (e) {
       console.warn('AI 景深失敗，改用亮度', e);
-      reason = 'AI 未完成（' + String(e?.message || e).slice(0, 40) + '），已改用亮度深度';
+      reason = '已改用亮度深度。AI 失敗原因：' + String(e?.message || e).slice(-90);
     }
     clearTimeout(timer);
   }
@@ -523,36 +527,34 @@ function boxBlur(src, w, h, r) {
 
 /* ---------------------------------------------------------------------
  * Transformers.js 放在 Web Worker 執行，運算時鏡頭畫面不會凍結。
- * 優先用 WebGPU（fp16）；不支援、失敗或輸出異常時改用 WASM（q8）。
+ * 手機的支援程度差很多，所以準備三種執行方式依序嘗試。
+ * 每種都用全新的 Worker：執行庫初始化失敗過一次，在同一個 Worker 內就無法再啟動。
  * ------------------------------------------------------------------- */
 const workerSource = `
-let pipePromise = null, T = null, device = '';
-async function create(cfg, dev) {
-  T = T || await import(cfg.url);
-  T.env.allowLocalModels = false;
-  device = dev;
-  const files = {};
-  const pipe = await T.pipeline('depth-estimation', cfg.model, {
-    device: dev, dtype: dev === 'webgpu' ? 'fp16' : 'q8',
-    progress_callback: p => {
-      if (p.status !== 'progress' || !p.total) return;
-      files[p.file] = [p.loaded, p.total];
-      const v = Object.values(files);
-      postMessage({ type: 'progress', loaded: v.reduce((s, x) => s + x[0], 0), total: v.reduce((s, x) => s + x[1], 0) });
-    },
-  });
-  // 降低輸入解析度以加快速度
-  const ip = pipe.processor.image_processor || pipe.processor;
-  if (ip && ip.size) ip.size = { width: cfg.input, height: cfg.input };
-  return pipe;
-}
+let pipe = null, T = null;
+const files = {};
 async function load(cfg) {
-  let gpu = false;
-  try { gpu = !!(await navigator.gpu?.requestAdapter())?.features.has('shader-f16'); } catch {}
-  if (gpu) { try { return await create(cfg, 'webgpu'); } catch (e) { console.warn('WebGPU 載入失敗，改用 WASM', e); } }
-  return create(cfg, 'wasm');
+  T = await import(cfg.url);
+  T.env.allowLocalModels = false;
+  try { T.env.backends.onnx.wasm.numThreads = 1; } catch {}     // GitHub Pages 無法使用多執行緒
+  if (cfg.device === 'webgpu') {
+    const a = await navigator.gpu?.requestAdapter();
+    if (!a) throw new Error('沒有 WebGPU');
+    if (!a.features.has('shader-f16')) throw new Error('WebGPU 不支援 fp16');
+  }
+  const options = cfg.lite ? { quantized: true } : { device: cfg.device, dtype: cfg.device === 'webgpu' ? 'fp16' : 'q8' };
+  options.progress_callback = p => {
+    if (p.status !== 'progress' || !p.total) return;
+    files[p.file] = [p.loaded, p.total];
+    const v = Object.values(files);
+    postMessage({ type: 'progress', loaded: v.reduce((s, x) => s + x[0], 0), total: v.reduce((s, x) => s + x[1], 0) });
+  };
+  pipe = await T.pipeline('depth-estimation', cfg.model, options);
+  // 降低輸入解析度以加快速度、減少記憶體
+  const ip = pipe.processor.image_processor || pipe.processor.feature_extractor || pipe.processor;
+  if (ip && ip.size) ip.size = { width: cfg.input, height: cfg.input };
 }
-async function run(pipe, m) {
+async function run(m) {
   const img = new T.RawImage(new Uint8ClampedArray(m.data), m.width, m.height, 4);
   const { predicted_depth: p } = await pipe(img);
   const [height, width] = p.dims.slice(-2);
@@ -567,59 +569,116 @@ let queue = Promise.resolve();
 onmessage = ({ data }) => { queue = queue.then(() => handle(data)); };
 async function handle(m) {
   try {
-    if (m.type === 'load') {
-      pipePromise = load(m.cfg);
-      await pipePromise;
-      return postMessage({ type: 'ready', device });
-    }
-    const pipe = await pipePromise;
-    let out;
-    try { out = await run(pipe, m); }
-    catch (e) {
-      if (device !== 'webgpu') throw e;
-      console.warn('WebGPU 推論失敗，改用 WASM', e);
-      pipePromise = create(m.cfg, 'wasm');
-      out = await run(await pipePromise, m);
-    }
-    postMessage({ type: 'result', id: m.id, device, ...out }, [out.data.buffer]);
-  } catch (e) { postMessage({ type: 'error', id: m.id, message: String(e?.message || e) }); }
+    if (m.type === 'load') { await load(m.cfg); return postMessage({ type: 'ready' }); }
+    const out = await run(m);
+    postMessage({ type: 'result', id: m.id, ...out }, [out.data.buffer]);
+  } catch (e) { postMessage({ type: 'error', message: String(e?.message || e) }); }
 }`;
 
-const ai = { worker: null, ready: false, progress: '', seq: 0, pending: new Map() };
-const aiCfg = { url: URLS.transformers, model: CFG.depthModel, input: CFG.depthInput };
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const AI_WAYS = {
+  lite: { name: '輕量 WASM', url: URLS.transformersLite, lite: true },
+  gpu: { name: 'WebGPU', url: URLS.transformers, device: 'webgpu' },
+  wasm: { name: 'WASM', url: URLS.transformers, device: 'wasm' },
+};
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
+};
+const ai = { worker: null, ready: null, way: '', ways: [], errors: [], progress: '', seq: 0, call: null };
 
-function loadAI() {
-  if (ai.worker) return;
-  const url = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
-  const w = ai.worker = new Worker(url, { type: 'module' });
-  const fail = msg => {                 // 整個 Worker 作廢，下次擷取時會重新載入
-    if (ai.worker !== w) return;
-    w.terminate(); ai.worker = null; ai.ready = false; ai.progress = 'AI 模型載入失敗';
-    for (const p of ai.pending.values()) p.no(new Error(msg));
-    ai.pending.clear();
-  };
-  w.onmessage = ({ data: m }) => {
-    if (m.type === 'progress') {
-      if (m.total < 1e6) return;        // 只有小型設定檔時不顯示進度
-      ai.progress = `下載模型 ${Math.round(m.loaded / m.total * 100)}%（${(m.loaded / 1e6).toFixed(0)}/${(m.total / 1e6).toFixed(0)} MB）`;
-    } else if (m.type === 'ready') { ai.ready = true; ai.progress = ''; console.log('AI 就緒，後端：' + m.device); }
-    else if (m.type === 'result') { ai.pending.get(m.id)?.ok(m); ai.pending.delete(m.id); ai.progress = ''; }
-    else if (m.id === undefined) { console.error('AI 載入失敗', m.message); fail('模型載入失敗'); }
-    else { ai.pending.get(m.id)?.no(new Error(m.message)); ai.pending.delete(m.id); }
-  };
-  w.onerror = e => { console.error(e); fail(e.message || 'Worker 錯誤'); };
-  ai.progress = '載入 AI 模型中';
-  w.postMessage({ type: 'load', cfg: aiCfg });
+// 正常離開或重新整理時清除記號；只有被系統強制關閉才會留下
+addEventListener('pagehide', () => store.set('vrg3d-ai-trying', null));
+
+/** 決定嘗試順序：上次成功的優先；上次載入到一半頁面就被系統關掉的，這次跳過 */
+function planAI() {
+  const order = isIOS ? ['lite', 'gpu', 'wasm'] : ['gpu', 'wasm', 'lite'];
+  const good = store.get('vrg3d-ai-ok'), crashed = store.get('vrg3d-ai-trying');
+  ai.errors = [];
+  ai.ways = order.filter(w => w !== crashed).sort((a, b) => (b === good) - (a === good));
+  if (crashed && AI_WAYS[crashed]) ai.errors.push(AI_WAYS[crashed].name + '：上次造成頁面中斷');
+  store.set('vrg3d-ai-trying', null);
 }
 
-function estimateDepthAI(photo) {
-  loadAI();
-  const id = ++ai.seq, { width, height } = photo;
-  const data = photo.getContext('2d').getImageData(0, 0, width, height).data.buffer;
-  return new Promise((ok, no) => {
-    ai.pending.set(id, { ok, no });
-    ai.worker.postMessage({ type: 'run', id, cfg: aiCfg, data, width, height }, [data]);
+/** 啟動一種執行方式，失敗就換下一種；全部失敗時丟出每一種的原因 */
+function loadAI() {
+  if (ai.ready) return ai.ready;
+  planAI();
+  ai.ready = (async () => {
+    while (ai.ways.length) {
+      ai.way = ai.ways[0];
+      try { await startWorker(ai.way); return; }
+      catch (e) { dropWay(e); }
+    }
+    throw allFailed();
+  })();
+  ai.ready.catch(() => {});
+  return ai.ready;
+}
+function allFailed() { ai.progress = 'AI 無法使用：' + ai.errors.at(-1); return new Error(ai.errors.join('；')); }
+function dropWay(e) {
+  const msg = AI_WAYS[ai.way].name + '：' + String(e?.message || e).slice(0, 90);
+  console.error('AI 執行方式失敗，換下一種', msg);
+  ai.errors.push(msg);
+  ai.ways.shift();
+  ai.worker?.terminate(); ai.worker = null;
+  store.set('vrg3d-ai-trying', null);
+  if (store.get('vrg3d-ai-ok') === ai.way) store.set('vrg3d-ai-ok', null);
+}
+
+function startWorker(way) {
+  store.set('vrg3d-ai-trying', way);
+  ai.progress = `載入 AI 模型中（${AI_WAYS[way].name}）`;
+  const url = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
+  const w = ai.worker = new Worker(url, { type: 'module' });
+  return ask(w, { type: 'load', cfg: { ...AI_WAYS[way], model: CFG.depthModel, input: CFG.depthInput } }).then(() => {
+    URL.revokeObjectURL(url);
+    store.set('vrg3d-ai-trying', null);
+    ai.progress = '';
+    console.log('AI 就緒，後端：' + AI_WAYS[way].name);
   });
+}
+
+/** 送出一個工作並等待結果；超過 60 秒沒有任何進展就視為卡住 */
+function ask(w, msg, transfer = []) {
+  return new Promise((ok, no) => {
+    let timer;
+    const alive = () => { clearTimeout(timer); timer = setTimeout(() => no(new Error('60 秒沒有回應')), 60000); };
+    alive();
+    w.onmessage = ({ data: m }) => {
+      alive();
+      if (m.type === 'progress') {
+        if (m.total < 1e6) return;        // 只有小型設定檔時不顯示進度
+        ai.progress = m.loaded < m.total ? `下載模型 ${Math.round(m.loaded / m.total * 100)}%（${(m.loaded / 1e6).toFixed(0)}/${(m.total / 1e6).toFixed(0)} MB）` : '模型下載完成，初始化中';
+        return;
+      }
+      clearTimeout(timer);
+      m.type === 'error' ? no(new Error(m.message)) : ok(m);
+    };
+    w.onerror = e => { clearTimeout(timer); no(new Error(e.message || 'Worker 無法啟動或記憶體不足')); };
+    w.postMessage(msg, transfer);
+  });
+}
+
+/** 估算深度；推論失敗時換下一種執行方式再算一次 */
+let aiQueue = Promise.resolve();
+function estimateDepthAI(photo) {
+  const job = aiQueue.then(async () => {
+    const { width, height } = photo;
+    await loadAI();
+    while (ai.ways.length) {
+      try {
+        if (!ai.worker) { ai.way = ai.ways[0]; await startWorker(ai.way); }
+        const data = photo.getContext('2d').getImageData(0, 0, width, height).data.buffer;
+        const out = await ask(ai.worker, { type: 'run', data, width, height }, [data]);
+        store.set('vrg3d-ai-ok', ai.way);
+        return out;
+      } catch (e) { dropWay(e); }
+    }
+    throw allFailed();
+  });
+  aiQueue = job.catch(() => {});
+  return job;
 }
 
 /* =====================================================================
@@ -1264,7 +1323,7 @@ function drawEyeHud(now) {
     || (app.state === 'DONE' ? (world.on ? '慢慢走進去，或舉起手掌收回' : '無法空間定位：右手捏住或原地踏步前進') : '');
   if (sub) pill(sub, W / 2, H * 0.87, u * 3.6, W * .8);
   hud.globalAlpha = 1;
-  if (DEBUG) text(`${fps.toFixed(0)} fps｜手部 ${hands.ms.toFixed(0)} ms｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}｜${cloud?.total ?? ''}`, W / 2, H * 0.95, u * 3, '#9fb3bd');
+  if (DEBUG) text(`${fps.toFixed(0)} fps｜手部 ${hands.ms.toFixed(0)} ms｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}｜AI ${ai.way ? AI_WAYS[ai.way].name : '-'}｜${cloud?.total ?? ''}`, W / 2, H * 0.95, u * 3, '#9fb3bd');
 }
 
 function text(s, x, y, size, color) {
@@ -1380,13 +1439,16 @@ $('btnGyro').onclick = () => {
 };
 $('btnMode').onclick = () => {
   app.useAI = !app.useAI; updateModeButton();
-  if (app.useAI) loadAI(); else skipAI?.();     // AI 運算途中切到 Mock 會立刻改用亮度
+  if (app.useAI) { if (!ai.ways.length) ai.ready = null; loadAI(); } else skipAI?.();     // AI 運算途中切到 Mock 會立刻改用亮度
 };
 glCanvas.addEventListener('click', e => {
   // 粒子出現時點四個角落 = 收回；點其他地方 = 開關工具列
   const cx = Math.min(e.clientX, innerWidth - e.clientX) / innerWidth, cy = Math.min(e.clientY, innerHeight - e.clientY) / innerHeight;
   if (hasCloud() && cx < 0.15 && cy < 0.3) return resetScan();
-  $('bar').hidden = !$('bar').hidden; });
+  $('bar').hidden = !$('bar').hidden;
+  $('aiLog').hidden = !ai.errors.length;
+  $('aiLog').textContent = 'AI 錯誤紀錄：' + ai.errors.join('；') + '（切到 Mock 再切回 AI 可重試）';
+ });
 for (const [id, key] of [['sRelief', 'relief'], ['sSize', 'size'], ['sDist', 'dist'], ['sSep', 'sep'], ['sShift', 'shift']]) {
   $(id).value = settings[key];
   $(id).oninput = e => {
