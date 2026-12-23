@@ -64,6 +64,7 @@
     <label>雙眼視差 <input id="sSep" type="range" min="0" max="0.12" step="0.002"><output></output></label>
     <label>畫面內移 <input id="sShift" type="range" min="0" max="0.25" step="0.005"><output></output></label>
     <label>捏合靈敏度 <input id="sPinch" type="range" min="0.12" max="0.4" step="0.01"><output></output></label>
+    <label>圖卡邊長 <input id="sCard" type="range" min="0.06" max="0.3" step="0.005"><output></output></label>
   </div>
   <button id="btnReset">收回粒子</button>
   <button id="btnCenter">抓取中央（免手勢）</button>
@@ -73,6 +74,7 @@
   <button id="btnStep"></button>
   <button id="btnLite"></button>
   <button id="btnFill"></button>
+    <button id="btnCard">圖卡定位：開</button>
   <button id="btnMode"></button>
   <button id="btnGyro"></button>
   <button id="btnFull">全螢幕</button>
@@ -89,7 +91,8 @@
     <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉動鏡頭選位置，<b>放開手指</b>場景就在那裡展開。</li>
     <li><b>走進去：</b>場景固定在真實空間，往前走一小步就進到裡面，也可以左右走、蹲下看。</li>
     <li><b>換位置：</b>場景展開後握拳 1 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
-    <li><b>校正走動：</b>場景會跟著你走時使用。單手<b>比 V</b> 停 1 秒，直走 1 公尺停下，再比一次 V。</li>
+    <li><b>圖卡（建議）：</b>先列印 <a href="card.pdf" target="_blank" style="color:#37d6b0">固定場景用的圖卡</a>（A4、實際大小 100%），貼在場景旁的牆上或地上。看到圖卡時會自動固定場景並校正走動。</li>
+    <li><b>校正走動：</b>沒有圖卡、場景會跟著你走時使用。單手<b>比 V</b> 停 1 秒，直走 1 公尺停下，再比一次 V。</li>
     <li><b>收回：</b>舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
   </ol>
   <p style="color:#ffc857">粒子會遮住部分視線。請慢慢走、避開樓梯與家具，最好有人在旁邊看著。</p>
@@ -170,7 +173,7 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'ultra', fill: false, pinch: 0.24 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'ultra', fill: false, pinch: 0.24, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -1058,7 +1061,7 @@ function watchStride(now) {
   if (stride.n < 7) return;
   const d = Math.hypot(stab.out.x - stride.from.x, stab.out.z - stride.from.z);
   stride.n = 0;
-  if (d / 6 < 0.2 && app.state === 'DONE' && !calib.from && now - stride.told > 60000) { stride.told = now; calibSay('走動距離偏短，場景會跟著你。請單手比 V 校正'); }
+  if (d / 6 < 0.2 && app.state === 'DONE' && !calib.from && now - stride.told > 60000) { stride.told = now; calibSay(card.world ? '走動距離偏短，請看著圖卡走幾步，會自動校正' : '走動距離偏短，場景會跟著你。請單手比 V 校正'); }
 }
 const diag = { drift: 0, grabs: 0, jumps: 0, limited: 0, resets: [], lost: 0 };       // 除錯紀錄：?debug 與面板會顯示
 const yawOf = q => {
@@ -1072,11 +1075,11 @@ function feedPose(rp, rq, status, now) {
   q.normalize();
   if (!stab.p) Object.assign(stab, { off: new THREE.Vector3(), yaw: 0, out: p.clone(), p: p.clone(), q: q.clone(), t: now });
   const dt = clamp((now - stab.t) / 1000, 0.001, 0.5);
-  if (cloud) {                                                    // 沒有場景時不必補償，直接採用引擎座標
+  if (cloud || card.world) {                                      // 沒有場景也沒有圖卡時不必補償，直接採用引擎座標
     const turned = stab.q.angleTo(q) > Math.max(0.35, 9 * dt), moved = p.distanceTo(stab.p) * stab.gain > Math.max(0.15, 4 * dt);
     if (status !== 'NORMAL' && !stab.limited) diag.limited++;
     stab.limited = status !== 'NORMAL';
-    if (turned || moved) diag.jumps++;
+    if (turned || moved) { diag.jumps++; card.track = []; card.ratios = []; }
     if (turned) stab.yaw += yawOf(stab.q) - yawOf(q);
     const still = imu.still(now);
     if (still && !moved) diag.drift += p.distanceTo(stab.p) * stab.gain;
@@ -1093,14 +1096,244 @@ function feedPose(rp, rq, status, now) {
   world.speed += (stab.out.distanceTo(before) / dt - world.speed) * Math.min(1, dt * 6);
   world.pos.copy(stab.out);
   world.quat.setFromAxisAngle(Y, stab.yaw).multiply(q);
+  noteCardPose(now, new THREE.Vector3(rp.x, rp.y, rp.z), stab.out, world.quat);
 }
 /** 改變走動比例，同時保持目前位置不變 */
 function setGain(g) {
   if (!stab.p) return;
   stab.gain = clamp(g, 0.3, 12);
-  if (!cloud) { stab.off.set(0, 0, 0); stab.out.copy(stab.p).multiplyScalar(stab.gain); world.pos.copy(stab.out); return; }   // 還沒有場景，直接換算
+  if (!cloud && !card.world) { stab.off.set(0, 0, 0); stab.out.copy(stab.p).multiplyScalar(stab.gain); world.pos.copy(stab.out); return; }   // 還沒有場景，直接換算
   stab.off.copy(stab.out).sub(stab.p.clone().multiplyScalar(stab.gain).applyAxisAngle(new THREE.Vector3(0, 1, 0), stab.yaw));
 }
+/* =====================================================================
+ * 5.55 圖卡定位
+ *     圖卡的實際大小已知，看到它就能算出鏡頭離它幾公尺，不受定位引擎的比例與漂移影響。
+ *     第一次看到時記住圖卡在空間中的位置，之後每次看到都把鏡頭位置修正回來，
+ *     場景因此跟圖卡保持固定的相對位置。看不到圖卡時，沿用原本的定位。
+ * ===================================================================== */
+/*CARD-BEGIN*/
+const CARD_BITS = '1011001101010010';         // 圖卡中央 4×4 的黑白圖樣（1 = 白），外圍一圈黑框
+/** 在灰階影像中找圖卡，回傳四個角（左上、右上、右下、左下）的像素座標。在 Worker 裡執行，不能使用外部變數 */
+function findCard(g, w, h, bits) {
+  // 1. 與周圍平均亮度比較，找出偏暗的像素
+  const I = new Float64Array((w + 1) * (h + 1)), r = Math.round(w / 14), dark = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0, sum = 0; x < w; x++) { sum += g[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + sum; }
+  for (let y = 0; y < h; y++) {
+    const a = Math.max(0, y - r), b = Math.min(h, y + r + 1);
+    for (let x = 0; x < w; x++) {
+      const c = Math.max(0, x - r), d = Math.min(w, x + r + 1);
+      const m = (I[b * (w + 1) + d] - I[a * (w + 1) + d] - I[b * (w + 1) + c] + I[a * (w + 1) + c]) / ((b - a) * (d - c));
+      dark[y * w + x] = g[y * w + x] < m - 8 ? 1 : 0;
+    }
+  }
+  const at = (x, y) => {                                        // 雙線性取樣
+    x = Math.min(w - 1.001, Math.max(0, x)); y = Math.min(h - 1.001, Math.max(0, y));
+    const i = x | 0, j = y | 0, u = x - i, v = y - j, k = j * w + i;
+    return (g[k] * (1 - u) + g[k + 1] * u) * (1 - v) + (g[k + w] * (1 - u) + g[k + w + 1] * u) * v;
+  };
+  // 2. 逐一檢查相連的暗色區塊
+  const stack = new Int32Array(w * h), px = new Int32Array(w * h);
+  let best = null;
+  for (let s0 = 0; s0 < w * h; s0++) {
+    if (dark[s0] !== 1) continue;
+    let n = 0, sp = 0, x0 = w, x1 = 0, y0 = h, y1 = 0, sx = 0, sy = 0;
+    stack[sp++] = s0; dark[s0] = 2;
+    while (sp) {
+      const i = stack[--sp], x = i % w, y = (i - x) / w;
+      px[n++] = i; sx += x; sy += y;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && dark[i - 1] === 1) { dark[i - 1] = 2; stack[sp++] = i - 1; }
+      if (x < w - 1 && dark[i + 1] === 1) { dark[i + 1] = 2; stack[sp++] = i + 1; }
+      if (y > 0 && dark[i - w] === 1) { dark[i - w] = 2; stack[sp++] = i - w; }
+      if (y < h - 1 && dark[i + w] === 1) { dark[i + w] = 2; stack[sp++] = i + w; }
+    }
+    if (x1 - x0 < 14 || y1 - y0 < 14 || n < 80 || x0 < 2 || y0 < 2 || x1 > w - 3 || y1 > h - 3) continue;
+    // 3. 四個角：離中心最遠的點、離它最遠的點、以及對角線兩側最遠的點
+    const far = f => { let m = -Infinity, k = 0; for (let i = 0; i < n; i++) { const x = px[i] % w, v = f(x, (px[i] - x) / w); if (v > m) { m = v; k = px[i]; } } return [k % w, k / w | 0, m]; };
+    const cx = sx / n, cy = sy / n, A = far((x, y) => (x - cx) ** 2 + (y - cy) ** 2), C = far((x, y) => (x - A[0]) ** 2 + (y - A[1]) ** 2);
+    const side = (x, y) => (C[0] - A[0]) * (y - A[1]) - (C[1] - A[1]) * (x - A[0]), len = Math.hypot(C[0] - A[0], C[1] - A[1]);
+    const B = far(side), D = far((x, y) => -side(x, y));
+    if (B[2] / len < 5 || D[2] / len < 5) continue;
+    let q = [A, D, C, B].map(p => [p[0], p[1]]);
+    let turn = 0; for (let i = 0; i < 4; i++) { const a = q[i], b = q[(i + 1) % 4]; turn += a[0] * b[1] - b[0] * a[1]; }
+    if (turn < 0) q.reverse();                                  // 統一為順時針
+    if (n > Math.abs(turn) / 2 * 1.1) continue;
+    // 4. 沿每條邊找亮度變化最大的位置，擬合直線，交點就是精確的角
+    let ok = true;
+    for (let pass = 0; pass < 2 && ok; pass++) {
+      const L = [];
+      for (let i = 0; i < 4 && ok; i++) {
+        const a = q[i], b = q[(i + 1) % 4], ex = b[0] - a[0], ey = b[1] - a[1], el = Math.hypot(ex, ey), nx = ey / el, ny = -ex / el, pts = [];
+        if (el < 10) { ok = false; break; }
+        const R = pass ? 2 : Math.min(4, el * 0.12);
+        for (let k = 0; k < 24; k++) {
+          const f = 0.08 + 0.84 * k / 23, mx = a[0] + ex * f, my = a[1] + ey * f;
+          let sw = 0, so = 0;
+          for (let o = -R; o <= R; o += 0.5) { const d = Math.max(0, at(mx + nx * (o + 0.7), my + ny * (o + 0.7)) - at(mx + nx * (o - 0.7), my + ny * (o - 0.7)) - 6); sw += d * d; so += d * d * o; }
+          if (sw > 60) pts.push([mx + nx * so / sw, my + ny * so / sw]);
+        }
+        if (pts.length < 15) { ok = false; break; }
+        let line = null, use = pts;
+        for (let it = 0; it < 3; it++) {                        // 去掉離群點再擬合
+          const m = use.length, ax = use.reduce((t, p) => t + p[0], 0) / m, ay = use.reduce((t, p) => t + p[1], 0) / m;
+          let xx = 0, xy = 0, yy = 0; for (const p of use) { xx += (p[0] - ax) ** 2; xy += (p[0] - ax) * (p[1] - ay); yy += (p[1] - ay) ** 2; }
+          const th = 0.5 * Math.atan2(2 * xy, xx - yy), lx = -Math.sin(th), ly = Math.cos(th);
+          line = [lx, ly, lx * ax + ly * ay];
+          const e = pts.map(p => Math.abs(lx * p[0] + ly * p[1] - line[2])), med = e.slice().sort((a, b) => a - b)[e.length >> 1];
+          if (it === 2 && med > 0.8) ok = false;
+          const keep = pts.filter((_, i) => e[i] <= Math.max(0.35, med * 2.5)); if (keep.length >= 8) use = keep;
+        }
+        L.push(line);
+      }
+      if (!ok) break;
+      q = q.map((_, i) => { const a = L[(i + 3) % 4], b = L[i], det = a[0] * b[1] - b[0] * a[1]; if (Math.abs(det) < 0.1) ok = false; return [(a[2] * b[1] - b[2] * a[1]) / det, (a[0] * b[2] - b[0] * a[2]) / det]; });
+    }
+    if (!ok || q.some(p => !(p[0] > -2 && p[1] > -2 && p[0] < w + 2 && p[1] < h + 2))) continue;
+    // 5. 換算成正面，讀出 6×6 格的黑白，比對圖樣
+    const [p0, p1, p2, p3] = q, dx1 = p1[0] - p2[0], dx2 = p3[0] - p2[0], dx3 = p0[0] - p1[0] + p2[0] - p3[0], dy1 = p1[1] - p2[1], dy2 = p3[1] - p2[1], dy3 = p0[1] - p1[1] + p2[1] - p3[1];
+    const dt = dx1 * dy2 - dx2 * dy1, G = (dx3 * dy2 - dx2 * dy3) / dt, H = (dx1 * dy3 - dx3 * dy1) / dt;
+    const map = (u, v) => { const k = G * u + H * v + 1; return at(((p1[0] - p0[0] + G * p1[0]) * u + (p3[0] - p0[0] + H * p3[0]) * v + p0[0]) / k, ((p1[1] - p0[1] + G * p1[1]) * u + (p3[1] - p0[1] + H * p3[1]) * v + p0[1]) / k); };
+    const cell = []; for (let y = 0; y < 6; y++) for (let x = 0; x < 6; x++) { let t = 0; for (const a of [0.35, 0.65]) for (const b of [0.35, 0.65]) t += map((x + a) / 6, (y + b) / 6); cell.push(t / 4); }
+    const sorted = cell.slice().sort((a, b) => a - b), lo = sorted[9], hi = sorted[31], mid = (lo + hi) / 2;
+    if (hi - lo < 25) continue;
+    let bad = 0; const inner = [];
+    for (let y = 0; y < 6; y++) for (let x = 0; x < 6; x++) { const v = cell[y * 6 + x] > mid ? 1 : 0; if (x % 5 && y % 5) inner.push(v); else bad += v; }
+    if (bad > 1) continue;
+    for (let k = 0; k < 4; k++) {                               // 四個方向都比對，決定哪個角是左上
+      let e = 0;
+      for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) { let a = x, b = y; for (let j = 0; j < k; j++) [a, b] = [3 - b, a]; if (inner[b * 4 + a] !== +bits[y * 4 + x]) e++; }
+      if (e <= 1 && (!best || e + bad < best.e)) best = { e: e + bad, q: [0, 1, 2, 3].map(i => q[(i + k) % 4]) };
+    }
+  }
+  return best && best.q;
+}
+/**
+ * 由四個角算出圖卡位置。鏡頭的方向已由動作感測得知，圖卡不是直立（牆上）就是平放（地上），
+ * 所以未知數只剩圖卡的水平朝向與位置，比單純從影像推算穩定很多。
+ * pts：[x, y] = 相對焦距的方向；m：鏡頭旋轉矩陣（鏡頭 → 世界，3×3 列優先）；half：圖卡半邊長
+ */
+function solveCard(pts, m, half) {
+  const corner = [[-half, half], [half, half], [half, -half], [-half, -half]];
+  const fit = (a, flat) => {
+    const c = Math.cos(a), s = Math.sin(a), Y = corner.map(([x, y]) => {
+      const X = c * x - (flat ? s * y : 0), Z = -s * x - (flat ? c * y : 0), V = flat ? 0 : y;
+      return [m[0] * X + m[3] * V + m[6] * Z, m[1] * X + m[4] * V + m[7] * Z, m[2] * X + m[5] * V + m[8] * Z];
+    });
+    // 朝向固定時，位置是線性最小平方
+    let sx = 0, sy = 0, sq = 0, bx = 0, by = 0, bz = 0;
+    Y.forEach((q, i) => { const [x, y] = pts[i], e = -q[0] - x * q[2], f = -q[1] - y * q[2]; sx += x; sy += y; sq += x * x + y * y; bx += e; by += f; bz += x * e + y * f; });
+    const tz = (bz - (sx * bx + sy * by) / 4) / (sq - (sx * sx + sy * sy) / 4), t = [(bx - sx * tz) / 4, (by - sy * tz) / 4, tz];
+    let err = 0;
+    Y.forEach((q, i) => { const z = -(q[2] + tz); err += z > 0.05 ? ((q[0] + t[0]) / z - pts[i][0]) ** 2 + ((q[1] + t[1]) / z - pts[i][1]) ** 2 : 1; });
+    return { t, err: Math.sqrt(err / 4), a, flat };
+  };
+  const all = [];
+  for (const flat of [false, true]) {
+    const N = 48, e = Array.from({ length: N }, (_, i) => fit(i / N * 2 * Math.PI, flat));
+    e.forEach((f, i) => {
+      if (f.err > e[(i + 1) % N].err || f.err > e[(i + N - 1) % N].err) return;
+      let b = f; for (let d = Math.PI / N; d > 2e-4; d /= 2) for (const k of [-d, d]) { const c = fit(b.a + k, flat); if (c.err < b.err) b = c; }
+      all.push(b);
+    });
+  }
+  all.sort((a, b) => a.err - b.err);
+  // 正面看圖卡時，稍微左轉與右轉幾乎分不出來；第二個解也很接近就不採用朝向
+  return all[0] && Object.assign(all[0], { sure: !all[1] || all[1].err > all[0].err * 2.5 });
+}
+/*CARD-END*/
+
+const focalPx = () => world.on && world.focal ? world.focal : 0.87 * (video.videoWidth || 1280);   // 影片焦距（像素）；備援：假設水平視角約 60 度
+const card = { odd: 0, worker: null, busy: false, last: 0, seen: 0, dist: 0, world: null, yaw: null, hits: [], yaws: [], track: [], ratios: [], hist: [], scaled: false, off: null, turn: 0, fixed: 0, count: 0, until: 0, ms: 0 };
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+function resetCard() { Object.assign(card, { world: null, yaw: null, hits: [], yaws: [], track: [], ratios: [], scaled: false, turn: 0 }); card.off?.set(0, 0, 0); }
+/** 記錄每一刻的鏡頭位置與方向，辨識結果晚一點才回來時可以對照 */
+function noteCardPose(t, raw, pos, quat) {
+  card.hist.push({ t, raw: raw && raw.clone(), pos: pos.clone(), quat: quat.clone() });
+  while (card.hist.length > 90) card.hist.shift();
+}
+let cardCanvas = null;
+/** 取一張畫面交給 Worker 找圖卡 */
+function scanCard(now) {
+  if (!settings.card || card.busy || !video.videoWidth || app.state === 'COMPUTING' || now - card.last < (now - card.seen < 1500 ? 160 : 330)) return;
+  card.last = now;
+  try {
+    if (!card.worker) {
+      card.worker = new Worker(URL.createObjectURL(new Blob([findCard + `;onmessage=({data:{d,w,h,b,t}})=>{const n=w*h,g=new Uint8Array(n);for(let i=0;i<n;i++)g[i]=(d[i*4]*77+d[i*4+1]*150+d[i*4+2]*29)>>8;let q=null;const s=performance.now();try{q=findCard(g,w,h,b)}catch{}postMessage({q,w,h,t,ms:performance.now()-s})}`], { type: 'text/javascript' })));
+      card.worker.onmessage = ({ data }) => { card.busy = false; card.ms = data.ms; if (data.q && settings.card) onCard(data); };
+      card.worker.onerror = e => { console.warn('圖卡辨識失敗', e.message); settings.card = false; };
+    }
+    const w = Math.min(960, video.videoWidth), h = Math.round(w * video.videoHeight / video.videoWidth);
+    cardCanvas ??= document.createElement('canvas');
+    if (cardCanvas.width !== w || cardCanvas.height !== h) { cardCanvas.width = w; cardCanvas.height = h; }
+    const ctx = cardCanvas.getContext('2d', { willReadFrequently: true });
+    card.draw ? card.draw(ctx, w, h) : ctx.drawImage(video, 0, 0, w, h);
+    const d = ctx.getImageData(0, 0, w, h).data;
+    card.busy = true;
+    card.worker.postMessage({ d, w, h, b: CARD_BITS, t: now }, [d.buffer]);
+  } catch (e) { console.warn('圖卡辨識無法使用', e); settings.card = false; card.busy = false; }
+}
+function onCard({ q, w, h, t }) {
+  const H = card.hist, at = H.reduce((b, p) => Math.abs(p.t - t) < Math.abs(b.t - t) ? p : b, H[0]);
+  if (!at || Math.abs(at.t - t) > 120) return;
+  const old = H.find(p => p.t > at.t - 130) || at;
+  if (at.t > old.t && at.quat.angleTo(old.quat) / (at.t - old.t) * 1000 > 0.5) return;       // 正在快速轉頭，影像與姿態對不齊
+  const f = focalPx() * w / video.videoWidth, m = new THREE.Matrix4().makeRotationFromQuaternion(at.quat).elements;
+  const r = solveCard(q.map(([x, y]) => [(x + 0.5 - w / 2) / f, (h / 2 - y - 0.5) / f]), [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]].map((_, i, a) => a[(i % 3) * 3 + (i / 3 | 0)]), settings.cardSize / 2);
+  if (!r || r.err * f > 3 + 0.02 * w * settings.cardSize || !r.t.every(Number.isFinite) || -r.t[2] < 0.1 || -r.t[2] > 8) return;
+  const now = performance.now(), rel = new THREE.Vector3(...r.t).applyQuaternion(at.quat);     // 鏡頭 → 圖卡
+  card.count++; card.dist = rel.length();
+  if (!card.world) {                                            // 連續幾次結果一致才記住圖卡的位置
+    if (!world.ready()) return;
+    const c = at.pos.clone().add(rel); card.hits = card.hits.filter(k => t - k.t < 2500); card.hits.push({ t, c });
+    const near = card.hits.filter(k => k.c.distanceTo(c) < 0.03 + card.dist * 0.03);
+    if (near.length < 4) return;
+    card.world = near.reduce((v, k) => v.add(k.c), new THREE.Vector3()).divideScalar(near.length);
+    card.seen = now; card.until = now + 4000;
+    return;
+  }
+  const want = card.world.clone().sub(rel), err = want.clone().sub(at.pos), gapT = Math.min(500, now - card.seen);
+  if (err.length() > 3 && ++card.odd < 6) return;               // 差太多可能是誤認，連續發生才相信
+  card.odd = 0; card.seen = now;
+  // 朝向：只在看得準的時候慢慢修正
+  if (r.sure) {
+    if (card.yaw === null) { card.yaws.push(r.a); if (card.yaws.length >= 6) { const a = card.yaws[0]; card.yaw = a + card.yaws.reduce((v, y) => v + wrap(y - a), 0) / card.yaws.length; } }
+    else { const d = wrap(card.yaw - r.a); if (Math.abs(d) < 0.6) turnWorld(d * (1 - Math.exp(-gapT / 2500))); }
+  }
+  if (at.t > old.t && at.quat.angleTo(old.quat) / (at.t - old.t) < 0.00015) learnScale(at, want, t);   // 頭幾乎沒轉時的資料才夠準
+  const k = 1 - Math.exp(-gapT / 250), move = err.multiplyScalar(k);      // 約 0.25 秒內平滑修正，不會突然跳
+  card.fixed += move.length();
+  shiftWorld(move);
+}
+/** 平移鏡頭在世界中的位置（場景與圖卡不動） */
+function shiftWorld(v) {
+  for (const p of card.hist) p.pos.add(v);
+  if (!world.on) { card.off.add(v); return; }
+  stab.off.add(v); stab.out.add(v); world.pos.copy(stab.out);
+}
+function turnWorld(a) {
+  if (!world.on) { card.turn += a; return; }
+  stab.yaw += a;
+  stab.off.copy(stab.out).sub(stab.p.clone().multiplyScalar(stab.gain).applyAxisAngle(new THREE.Vector3(0, 1, 0), stab.yaw));
+}
+/** 看著圖卡走動時，比較「圖卡量到的距離」與「引擎回報的距離」，自動算出走動比例 */
+function learnScale(at, want, t) {
+  if (!world.on || !at.raw) return;
+  let T = card.track = card.track.filter(k => t - k.t < 6000);
+  if (T.length && t - T[T.length - 1].t > 1200) T = card.track = [];      // 中間有一段看不到圖卡，可能已經漂移，重新累積
+  let far = null, most = 0.4;
+  for (const k of T) { const d = Math.hypot(want.x - k.m.x, want.z - k.m.z); if (d > most && d / (t - k.t) > 0.00025) { most = d; far = k; } }   // 走得夠快才算，漂移的影響才小
+  if (!T.length || t - T[T.length - 1].t > 250) T.push({ t, m: want.clone(), p: at.raw.clone() });
+  if (!far) return;
+  const r = most / Math.max(1e-6, Math.hypot(at.raw.x - far.p.x, at.raw.z - far.p.z));
+  if (r > 8 || r < 0.2) return;                                 // 引擎幾乎沒量到移動，比例沒有意義
+  card.ratios.push(r); if (card.ratios.length > 7) card.ratios.shift();
+  if (card.ratios.length < 4) return;
+  const R = card.ratios.slice().sort((a, b) => a - b), mid = R[R.length >> 1];
+  if (R[R.length - 1] / R[0] > 1.15) return;                    // 幾次結果要一致才採用
+  if (Math.abs(mid / stab.gain - 1) > 0.03) setGain(stab.gain + (mid - stab.gain) * (card.scaled ? 0.15 : 1));   // 第一次直接套用，之後慢慢微調
+  card.scaled = true;
+}
+
 /** 正在走動：這時手勢與螢幕角落容易誤觸，先不接受收回 */
 const isMoving = () => world.on ? world.speed > 0.25 : Math.abs(walk.speed) > 0.1;
 
@@ -1213,7 +1446,7 @@ function updateGyro(dt) {
 }
 
 const walk = { pos: null, speed: 0, dir: 0, seen: 0, armed: false, left: 0 };
-function resetWalk() { Object.assign(walk, { speed: 0, dir: 0, armed: false, left: 0 }); walk.pos?.set(0, 0, 0); step.last = 0; }
+function resetWalk() { if (card.world && !world.on && walk.pos) card.off.add(walk.pos); Object.assign(walk, { speed: 0, dir: 0, armed: false, left: 0 }); walk.pos?.set(0, 0, 0); step.last = 0; }
 
 /** 右手捏住 = 前進，左手捏住 = 後退；抓取照片的那次捏合要先放開才算 */
 function updateWalkHands(now) {
@@ -1259,7 +1492,7 @@ function updateWalk(dt, now) {
 
   const next = walk.pos.clone().addScaledVector(f.normalize(), d).clampLength(0, CFG.walkMax);
   // 換成場景座標，檢查前方有沒有東西；後退不受限制
-  const rel = new THREE.Vector3(next.x, 0, next.z).applyMatrix4(cloud.u.uAnchor.value.clone().invert());
+  const rel = new THREE.Vector3(next.x + card.off.x, 0, next.z + card.off.z).applyMatrix4(cloud.u.uAnchor.value.clone().invert());
   if (d > 0 && rel.z < 0 && Math.hypot(rel.x, rel.z) > walkLimit(rel.x, rel.z)) { walk.speed = 0; walk.left = 0; return; }
   walk.pos.copy(next);
 }
@@ -1278,8 +1511,10 @@ function updatePose(now) {
   if (world.on) { camera.position.copy(world.pos); camera.quaternion.copy(world.quat); return; }
   updateGyro(dt);
   if (gyro.on && gyro.smooth) camera.quaternion.copy(gyro.smooth); else camera.quaternion.identity();
+  camera.quaternion.premultiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), card.turn));
   updateWalk(dt, now);
-  camera.position.set(walk.pos.x, CFG.eyeHeight, walk.pos.z);
+  camera.position.set(walk.pos.x, CFG.eyeHeight, walk.pos.z).add(card.off);
+  noteCardPose(now, null, camera.position, camera.quaternion);
 }
 
 /* =====================================================================
@@ -1313,7 +1548,7 @@ function initThree(context) {
   camera = new THREE.PerspectiveCamera(50, 1, 0.05, 20);
   camera.focus = SRC_DIST;
   stereo = new THREE.StereoCamera();
-  walk.pos = new THREE.Vector3(); world.pos = new THREE.Vector3(); world.quat = new THREE.Quaternion();
+  walk.pos = new THREE.Vector3(); card.off = new THREE.Vector3(); world.pos = new THREE.Vector3(); world.quat = new THREE.Quaternion();
 }
 
 function resize() {
@@ -1329,7 +1564,7 @@ function resize() {
 
 /** 虛擬相機視角 = 真實鏡頭視角，粒子才會牢牢貼在現實空間裡 */
 function updateFov() {
-  const f = world.on && world.focal ? world.focal : 0.87 * (video.videoWidth || 1280);   // 備援：假設水平視角約 60 度
+  const f = focalPx();
   const fov = 2 * Math.atan(view.H / 2 / (f * coverScale())) * 180 / Math.PI, aspect = view.eyeW / view.H;
   if (!(fov > 1) || (Math.abs(fov - camera.fov) < 0.01 && Math.abs(aspect - camera.aspect) < 1e-4)) return;
   camera.fov = fov; camera.aspect = aspect;
@@ -1830,19 +2065,20 @@ function drawEyeHud(now) {
   const shaky = world.on && world.status !== 'NORMAL';
   const alert = calib.from ? (shaky ? '定位不穩，請看向有花紋的地方' : `目前量到 ${calibDist().toFixed(2)} 公尺`)
     : now < calib.until ? calib.msg
+    : now < card.until ? '已鎖定圖卡，場景會固定在空間中'
     : shaky && app.state === 'SEARCH' && world.ready() ? '定位不穩，請看向有花紋的地方'
     : app.state !== 'DONE' ? ''
-    : shaky ? '定位不穩，場景可能跟著移動。請放慢，看向有紋理的地方'
+    : shaky && now - card.seen > 1500 ? (card.world ? '定位不穩，請看一眼圖卡' : '定位不穩，場景可能跟著移動。請放慢，看向有紋理的地方')
     : walkedOut() ? '已走到場景背後，請往回走'
     : fill.busy || now < fill.until ? fill.note : '';
   hud.globalAlpha = app.state === 'DONE' && !alert ? 1 - smooth((now - app.since - 4000) / 800) : 1;
   if (calib.from) pill('校正中：直走 1 公尺，停下再比 V', W / 2, H * 0.13, u * 4.6, W * .8);
   else if (!alert || app.state !== 'DONE') pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
   const sub = alert || (cloud?.held?.lost ? '看不到手，請把手放回畫面' : '') || app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
-    || (app.state === 'DONE' ? (world.on ? '走進去看看。握拳可移動場景，張掌收回' : '無法空間定位：右手捏住或原地踏步前進') : '');
+    || (app.state === 'DONE' ? (world.on ? '走進去看看。握拳可移動場景，張掌收回' : card.world ? '看著圖卡就能走動；看不到時，右手捏住前進' : '無法空間定位：右手捏住或原地踏步前進') : '');
   if (sub) pill(sub, W / 2, H * 0.87, u * 3.6, W * .8);
   hud.globalAlpha = 1;
-  if (DEBUG) text(`${fps.toFixed(0)} fps｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}${cloud ? `｜已走 ${walked().toFixed(2)}m` : ''}｜${ai.way ? AI_WAYS[ai.way].name : '-'}`, W / 2, H * 0.95, u * 2.8, '#9fb3bd');
+  if (DEBUG) text(`${fps.toFixed(0)} fps｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}${settings.card ? (performance.now() - card.seen < 1000 ? `｜圖卡 ${card.dist.toFixed(2)}m` : card.world ? '｜圖卡 看不到' : '') : ''}${cloud ? `｜已走 ${walked().toFixed(2)}m` : ''}｜${ai.way ? AI_WAYS[ai.way].name : '-'}`, W / 2, H * 0.95, u * 2.8, '#9fb3bd');
 }
 
 function text(s, x, y, size, color) {
@@ -1874,6 +2110,7 @@ function frame(t) {
   else if ((view.slow || 0) < 2 && t - view.slowAt > 3000) { view.slow = (view.slow || 0) + 1; view.slowAt = t; resize(); }   // 持續低於 26 fps：3D 解析度降一級，最多兩級
   updatePose(t);                        // 先更新位置，擷取時才會用到最新姿態
   detectHands(t);
+  scanCard(t);
   if (app.state === 'COUNTDOWN' && t - app.countStart >= CFG.countStepMs * 3) captureAndProject(app.box);
   renderGL(t);
   drawHud(t);
@@ -1952,6 +2189,7 @@ $('btnCalib').onclick = toggleCalib;
 function toggleCalib() {
   if (!world.on || !stab.p) return calibSay('目前無法空間定位，偵測不到走動，不能校正');
   if (calib.from) return finishCalib();
+  if (card.world && card.scaled) return calibSay('圖卡已經自動校正，不用再比 V');
   $('bar').hidden = true;
   if (world.status !== 'NORMAL') return calibSay('定位不穩，請先看向有花紋的地方再校正');
   calib.from = stab.out.clone(); $('btnCalib').textContent = '走 1 公尺後按這裡';
@@ -1965,6 +2203,9 @@ function setQuality(q) {                                      // 解析度立即
 }
 setQuality(settings.quality);
 $('btnLite').onclick = () => { const k = Object.keys(CFG.quality); setQuality(k[(k.indexOf(settings.quality) + 1) % k.length]); };
+function showCard() { $('btnCard').textContent = '圖卡定位：' + (settings.card ? '開' : '關'); }
+showCard();
+$('btnCard').onclick = () => { settings.card = !settings.card; resetCard(); showCard(); saveSettings(); };
 function setFill(on) {
   settings.fill = on; saveSettings();
   $('btnFill').textContent = 'AI 補側面：' + (on ? '開' : '關');
@@ -1993,7 +2234,7 @@ $('btnRecenter').onclick = () => {
   if (!world.on) return;
   app.jobId++; backToSearch();
   world.status = ''; world.firstAt = performance.now();
-  stab.p = null; stab.gain = 1; stopCalib();
+  stab.p = null; stab.gain = 1; resetCard(); stopCalib();
   window.XR8.XrController.recenter();
 };
 /** 依模式只顯示用得到的按鈕 */
@@ -2016,7 +2257,7 @@ glCanvas.addEventListener('click', e => {
   const cx = Math.min(e.clientX, innerWidth - e.clientX) / innerWidth, cy = Math.min(e.clientY, innerHeight - e.clientY) / innerHeight;
   if (hasCloud() && cx < 0.15 && cy < 0.3) { if (!isMoving()) resetScan('點角落'); return; }
   $('bar').hidden = !$('bar').hidden;
-  const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、${cloud ? `已走 ${walked().toFixed(2)} 公尺` : '尚未展開場景'}、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、扣除漂移 ${diag.drift.toFixed(2)} 公尺、握拳抓起 ${diag.grabs} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
+  const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、${cloud ? `已走 ${walked().toFixed(2)} 公尺` : '尚未展開場景'}、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、扣除漂移 ${diag.drift.toFixed(2)} 公尺、圖卡${!settings.card ? '關閉' : card.world ? `已鎖定（看到 ${card.count} 次、修正 ${card.fixed.toFixed(2)} 公尺、${card.scaled ? '已自動校正比例' : '比例未校正'}）` : '未看到'}、握拳抓起 ${diag.grabs} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
   if (crashed) log.push('上次看場景時頁面被系統關閉，已自動改用流暢畫質');
   if (diag.lost) log.push(`顯示晶片重置 ${diag.lost} 次`);
   if (fill.error || (fill.note && !fill.busy)) log.push(fill.note + (fill.error ? '：' + fill.error : ''));
@@ -2024,13 +2265,14 @@ glCanvas.addEventListener('click', e => {
   $('aiLog').hidden = false;
   $('aiLog').textContent = log.join('。');
  });
-for (const [id, key] of [['sRelief', 'relief'], ['sSize', 'size'], ['sDist', 'dist'], ['sSep', 'sep'], ['sShift', 'shift'], ['sPinch', 'pinch']]) {
+for (const [id, key] of [['sRelief', 'relief'], ['sSize', 'size'], ['sDist', 'dist'], ['sSep', 'sep'], ['sShift', 'shift'], ['sPinch', 'pinch'], ['sCard', 'cardSize']]) {
   $(id).value = settings[key];
   const show = () => { $(id).nextElementSibling.value = +settings[key].toFixed(3); };
   show();
   $(id).oninput = e => {
     settings[key] = +e.target.value;
     show();
+    if (key === 'cardSize') resetCard();
     if (key === 'dist' && cloud) placeAnchor();
     if ((key === 'size' || key === 'relief') && cloud?.depth) buildScene();
     try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {}
@@ -2040,7 +2282,7 @@ addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', resize);
 
 if (!isSecureContext) $('startMsg').textContent = '目前不是 HTTPS 連線，瀏覽器會封鎖相機。請改用 https:// 網址（例如 GitHub Pages）。';
-if (DEBUG) window.__vrg = { imu, analyseHand, fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
+if (DEBUG) window.__vrg = { card, resetCard, findCard, solveCard, CARD_BITS, focalPx, imu, analyseHand, fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
 </script>
 </body>
 </html>
