@@ -83,8 +83,9 @@
   <ol>
     <li>清出至少 2～3 公尺的空間，站好後按啟動，允許相機與動作感測。</li>
     <li>照提示拿著手機<b>慢慢前後左右移動</b>，讓它認識空間，再放進眼鏡。</li>
-    <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.5 秒。也可以兩手只伸食指框住照片。</li>
-    <li><b>走進去：</b>場景會固定在你前方的真實空間，直接走過去、繞著看、蹲下看都可以。</li>
+    <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.5 秒。</li>
+    <li><b>放置：</b>照片會停在指尖。捏住不放、轉動鏡頭選位置，<b>放開手指</b>場景就在那裡展開。</li>
+    <li><b>走進去：</b>場景固定在真實空間，往前走一小步就進到裡面，也可以左右走、蹲下看。</li>
     <li><b>收回：</b>舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
   </ol>
   <p style="color:#ffc857">粒子會遮住部分視線。請慢慢走、避開樓梯與家具，最好有人在旁邊看著。</p>
@@ -126,7 +127,7 @@ const CFG = {
   expandMs: 1800,         // 飛散 → 聚合 → 展開的總時間
   collapseMs: 900,        // 收回動畫的時間
   nearDist: 1.0,          // 照片中最近的東西，離擷取時的站立位置多遠（公尺）
-  roomDepth: 4.5,         // 正前方主要表面離拍攝點的目標距離（公尺）
+  roomDepth: 3.0,         // 不論照片拍得多遠，正前方主要表面都調整到離拍攝點這麼遠（公尺）
   photoTan: 0.65,         // 假設的照片視角（半角正切值，0.65 約等於 66 度）
   extraMax: 14000,        // 補背景與側面厚度的額外粒子上限
   eyeHeight: 1.5,         // 沒有空間定位時假設的眼睛高度（公尺）
@@ -142,6 +143,7 @@ const CFG = {
   dwellMove: 0.035,       // 靜止容許的位移（佔畫面比例）
   minBox: 0.10,           // 選取框最小邊長（佔畫面比例）
   countStepMs: 600,       // 倒數每一拍的長度
+  lostMs: 4000,           // 捏著照片時手離開畫面多久，就視為放開
   palmMs: 1500,           // 張開手掌靜止多久收回
   palmMove: 0.05,         // 手掌靜止容許的位移（佔畫面比例）
   pinchOn: 0.33, pinchOff: 0.46,  // 捏合門檻：畫面上的指距 ÷ 手掌長（放開門檻較寬，避免抖動）
@@ -153,19 +155,22 @@ const video = $('video'), glCanvas = $('gl'), hudCanvas = $('hud'), hud = hudCan
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 1.2, step: true, lite: false };
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, lite: false };
 try {
-  const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}');
+  const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
   if ('sep' in v1) settings.sep = v1.sep;
-  Object.assign(settings, v2);
+  delete v2.dist;                                    // 場景距離改用新的預設值，其他設定沿用
+  Object.assign(settings, v2, v3);
 } catch {}
 
 /* =====================================================================
  * 1. 狀態機
  *    SEARCH ──右手捏合 0.5 秒──────────────┐
  *       ⇅                                  ▼
- *    FRAMING（雙手框選）→ COUNTDOWN → COMPUTING → EXPAND → DONE
+ *    FRAMING（雙手框選）→ COUNTDOWN → COMPUTING → HELD → EXPAND → DONE
+ *    單手捏合時，照片粒子會停在指尖（cloud.held），放開手指才在該方向展開；
+ *    HELD 表示景深已算好、只等放開。放開時還沒算好，就停在放開的位置等待。
  *       ▲                                                   │
  *       └──────────── COLLAPSE ◄── 張開手掌 1.5 秒 / 點角落 ─┘
  * ===================================================================== */
@@ -192,12 +197,13 @@ const statusText = () => ({
     : app.grabStart ? '抓取中，請捏住' : '把照片對準中央框，右手捏合',
   FRAMING: '框選中：保持不動或雙手捏合',
   COUNTDOWN: '即將擷取，請保持頭部不動',
-  COMPUTING: app.useAI ? 'AI 計算景深中' : '計算景深中',
+  COMPUTING: cloud?.held ? '捏住不放，轉頭選擇位置' : app.useAI ? 'AI 計算景深中，完成後在此展開' : '計算景深中',
+  HELD: '準備好了，放開手指釋放場景',
   EXPAND: '展開中',
   DONE: world.on ? '場景已固定在現實空間（' + app.resultMode + '）' : '3D 場景完成（' + app.resultMode + '）',
   COLLAPSE: '粒子收回中',
 })[app.state];
-const hasCloud = () => ['COMPUTING', 'EXPAND', 'DONE'].includes(app.state);
+const hasCloud = () => ['COMPUTING', 'HELD', 'EXPAND', 'DONE'].includes(app.state);
 
 function setState(s, note = '') { app.state = s; app.note = note; app.since = performance.now(); }
 
@@ -326,7 +332,7 @@ function analyseHand(lm, w, label, prev) {
 
 function detectHands(now) {
   const busy = !!cloud;
-  if (!hands.ready || video.readyState < 2 || now - hands.lastRun < (app.state === 'DONE' ? (!world.on ? 80 : isMoving() ? 500 : 160) : busy ? CFG.handIntervalIdle : CFG.handInterval)) return;
+  if (!hands.ready || video.readyState < 2 || now - hands.lastRun < (cloud?.held ? CFG.handInterval : app.state === 'DONE' ? (!world.on ? 80 : isMoving() ? 500 : 160) : busy ? CFG.handIntervalIdle : CFG.handInterval)) return;
   hands.lastRun = now;
   let r;
   try { r = hands.landmarker.detectForVideo(video, now); }
@@ -357,6 +363,7 @@ function rightHand() {
 
 /** 由手勢驅動狀態機 */
 function updateGestures(now) {
+  if (cloud?.held && hasCloud()) return updateHeld(now);
   if (hasCloud()) { if (!world.on) updateWalkHands(now); return updatePalmReset(now); }
   if (app.state !== 'SEARCH' && app.state !== 'FRAMING') return;
   if (now < app.cooldownUntil || !world.ready()) return;
@@ -435,6 +442,26 @@ function updatePalmReset(now) {
   else if (now - app.palmStart >= CFG.palmMs) resetScan('張掌');
 }
 
+/** 照片被捏在指尖時：跟著手移動，手指張開才釋放 */
+function updateHeld(now) {
+  const held = cloud.held, away = h => Math.hypot(h.pinchAt.x - held.x, h.pinchAt.y - held.y);
+  const h = hands.list.filter(h => away(h) < 0.45).sort((a, b) => away(a) - away(b))[0];
+  held.lost = !h && now - held.seen > 500;
+  if (h) {
+    held.seen = now;
+    if (h.pinch) { held.x = h.pinchAt.x; held.y = h.pinchAt.y; held.openAt = 0; }
+    else if (!held.openAt) held.openAt = now;
+    else if (now - held.openAt > 150) releaseHeld();            // 連續看到張開才算放開，避免短暫誤判
+  } else if (now - held.seen > CFG.lostMs) releaseHeld();       // 手離開畫面太久，視為放開
+}
+function releaseHeld() {
+  const { held } = cloud;
+  cloud.held = null;
+  app.palmArmed = false; app.palmClear = app.palmStart = 0;     // 放開後手是張開的，不能誤判成收回
+  placeStand(camAt(held.sx, held.sy));                          // 場景朝手指所指的方向展開
+  if (app.state === 'HELD') { buildScene(); setState('EXPAND', app.note); }
+}
+
 /** 以看得見的單眼畫面為準，取中央區域 */
 function centerBox() {
   const s = coverScale(), hw = view.eyeW / (video.videoWidth * s) * CFG.grabBox / 2, hh = view.H / (video.videoHeight * s) * CFG.grabBox / 2;
@@ -493,7 +520,9 @@ async function captureAndProject(box, pullAt) {
   if (id !== app.jobId) return;         // 期間已重置，丟棄結果
   skipAI = null;
   app.resultMode = depth ? 'AI 景深' : 'Mock 亮度';
-  setCloudDepth(depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth));
+  cloud.depth = depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth);
+  if (cloud.held) return setState('HELD', reason);              // 還捏著：等放開手指再展開
+  buildScene();
   setState('EXPAND', reason);
 }
 
@@ -1125,22 +1154,40 @@ function createCloud(photo, box, pullAt) {
 
 /** 記下擷取瞬間的位置：照片原位置、以及場景在現實空間的錨點 */
 function placeCloud(box, pullAt) {
-  const { u, nx } = cloud, halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-  const at = (x, y) => {                                        // 影片座標 → 鏡頭前 SRC_DIST 處的 3D 位置
-    const [ex, ey] = toEye(x, y);
-    return [(ex / view.eyeW * 2 - 1) * halfH * camera.aspect * SRC_DIST, (1 - ey / view.H * 2) * halfH * SRC_DIST];
-  };
-  const [x0, y0] = at(box.x0, box.y0), [x1, y1] = at(box.x1, box.y1);
+  const { u, nx } = cloud;
+  const [x0, y0] = camAt(box.x0, box.y0), [x1, y1] = camAt(box.x1, box.y1);
   const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   u.uSrc.value.set(cx, cy, x1 - x0, y0 - y1);
   u.uSrcGap.value = (x1 - x0) / nx;
-  if (pullAt) { const [px, py] = at(pullAt.x, pullAt.y); u.uPull.value.set(px - cx, py - cy, 0.25); }
+  if (pullAt) { const [px, py] = camAt(pullAt.x, pullAt.y); u.uPull.value.set(px - cx, py - cy, 0.25); }
   else u.uPull.value.set(0, 0, 0.25);
   camera.updateMatrixWorld();
   u.uCapture.value.copy(camera.matrixWorld);
-
-  // 錨點：使用者正前方的地板（距離可調），正面朝向當時面對的水平方向，所以場景一定是直立的
-  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+  // 單手捏合：粒子接著會飛到指尖並停在那裡
+  cloud.src0 = u.uSrc.value.clone(); cloud.gap0 = u.uSrcGap.value; cloud.pull0 = u.uPull.value.clone();
+  if (pullAt) cloud.held = { x: pullAt.x, y: pullAt.y, sx: pullAt.x, sy: pullAt.y, at: performance.now(), seen: performance.now(), openAt: 0, lost: false };
+  placeStand([0, 0]);
+}
+/** 影片座標 → 鏡頭前 SRC_DIST 處的位置（相機座標，公尺） */
+function camAt(x, y) {
+  const [ex, ey] = toEye(x, y), halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  return [(ex / view.eyeW * 2 - 1) * halfH * camera.aspect * SRC_DIST, (1 - ey / view.H * 2) * halfH * SRC_DIST];
+}
+/** 每幀把捏住的照片粒子移到指尖，並跟著鏡頭轉動 */
+function followHand(now) {
+  const { held, u, src0 } = cloud, k = smooth((now - held.at) / 600), size = 1 - 0.72 * k;
+  held.sx += (held.x - held.sx) * 0.35; held.sy += (held.y - held.sy) * 0.35;    // 平滑，避免跟著手抖
+  const [x, y] = camAt(held.sx, held.sy);
+  camera.updateMatrixWorld();
+  u.uCapture.value.copy(camera.matrixWorld);
+  u.uSrc.value.set(src0.x + (x - src0.x) * k, src0.y + (y + src0.w * size * 0.45 - src0.y) * k, src0.z * size, src0.w * size);   // 略高於指尖，不被手擋住
+  u.uSrcGap.value = cloud.gap0 * size;
+  u.uPull.value.copy(cloud.pull0).multiplyScalar(1 - k);
+}
+/** 決定場景的位置與方向。dir：相機座標中的方向（0,0 為畫面正中央） */
+function placeStand([dx, dy]) {
+  // 錨點：指定方向的地板（距離可調），正面朝向使用者，所以場景一定是直立的
+  const f = new THREE.Vector3(dx, dy, -SRC_DIST).normalize().applyQuaternion(camera.quaternion);
   if (Math.hypot(f.x, f.z) < 0.3) f.set(0, 1, 0).applyQuaternion(camera.quaternion);   // 正在低頭看桌面時，改用螢幕上方當前方
   cloud.yaw = Math.atan2(-f.x, -f.z);
   const p = cloud.stand = camera.position.clone();
@@ -1155,7 +1202,6 @@ function placeAnchor() {
 }
 
 /** 深度就緒：建立場景 */
-function setCloudDepth(depth) { cloud.depth = depth; buildScene(); }
 
 /**
  * 把照片重建成真實尺度的立體場景（公尺，原點為拍攝點正下方的地板）：
@@ -1169,10 +1215,10 @@ function buildScene() {
   const tx = CFG.photoTan * Math.min(1, aspect), ty = tx / aspect;
   const near = CFG.nearDist, far = near + 1 + settings.relief * 11;
   const zs = new Float32Array(n), kx = x => ((x + 0.5) / nx * 2 - 1) * tx, ky = y => (1 - (y + 0.5) / ny * 2) * ty;
-  // 自動決定大小：讓正前方的主要表面至少離拍攝點 4.5 公尺，在房間裡才有空間走進去
+  // 自動決定大小：遠景照片拉近、近物照片推遠，讓主要表面都落在幾步路內
   const mid = [];
   for (let y = Math.floor(ny * 0.4); y < ny * 0.6; y++) for (let x = Math.floor(nx * 0.3); x < nx * 0.7; x++) mid.push(depth[y * nx + x]);
-  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * clamp(CFG.roomDepth * (m / near + (1 - m) / far), 1, 2.5);
+  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * clamp(CFG.roomDepth * (m / near + (1 - m) / far), 0.4, 1.8);
   for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
     let z = S / (depth[i] / near + (1 - depth[i]) / far);
     const k = ky(y); if (k < 0) z = Math.min(z, eye / -k);      // 貼齊地板
@@ -1308,7 +1354,9 @@ function animateCloud(now) {
   u.uAlpha.value = 1;
   u.uHead.value.copy(camera.position);
   const HOVER = 0.42;                                           // 等待深度時的鬆散程度
-  if (app.state === 'COMPUTING') {
+  if (cloud.held) followHand(now);
+  if (app.state === 'HELD') { cloud.form = 0; cloud.scatter += (0.25 - cloud.scatter) * 0.08; }
+  else if (app.state === 'COMPUTING') {
     cloud.form = 0; cloud.scatter = HOVER * smooth((t - 120) / 900);
   } else if (app.state === 'EXPAND') {
     const p = clamp(t / CFG.expandMs, 0, 1);
@@ -1336,7 +1384,7 @@ function renderGL(now) {
   else { bgMat.uniforms.map.value = videoTex; bgMat.uniforms.flip.value = 0; }
   if (video.videoWidth) bgMat.uniforms.scale.value.set(eyeW / (video.videoWidth * s), H / (video.videoHeight * s));
   // 只稍微調暗現實背景：場景要和房間並存，走動時也要看得到周圍
-  const dim = { COMPUTING: 0.7, EXPAND: 0.6, DONE: 0.7 }[app.state] ?? 1;
+  const dim = { COMPUTING: 0.8, HELD: 0.85, EXPAND: 0.6, DONE: 0.7 }[app.state] ?? 1;
   bgMat.uniforms.dim.value += (dim - bgMat.uniforms.dim.value) * 0.08;
 
   updateFov();
@@ -1445,7 +1493,7 @@ function drawEyeHud(now) {
     : walkedOut() ? '已走到場景背後，請往回走' : '';
   hud.globalAlpha = app.state === 'DONE' && !alert ? 1 - smooth((now - app.since - 4000) / 800) : 1;
   if (!alert) pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
-  const sub = alert || app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
+  const sub = alert || (cloud?.held?.lost ? '看不到手，請把手放回畫面' : '') || app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
     || (app.state === 'DONE' ? (world.on ? '慢慢走進去，或舉起手掌收回' : '無法空間定位：右手捏住或原地踏步前進') : '');
   if (sub) pill(sub, W / 2, H * 0.87, u * 3.6, W * .8);
   hud.globalAlpha = 1;
@@ -1555,7 +1603,7 @@ $('btnCalib').onclick = () => {
 function updateLiteButton() { $('btnLite').textContent = '流暢模式：' + (settings.lite ? '開' : '關'); }
 function setLite(on) {
   settings.lite = on; updateLiteButton(); resize();
-  try { localStorage.setItem('vrg3d-v2', JSON.stringify(settings)); } catch {}
+  try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {}
 }
 updateLiteButton();
 $('btnLite').onclick = () => setLite(!settings.lite);      // 解析度立即生效，粒子數從下一次抓取開始
@@ -1570,7 +1618,7 @@ function updateStepButton() { $('btnStep').textContent = '踏步前進：' + (se
 updateStepButton();
 $('btnStep').onclick = () => {
   settings.step = !settings.step; updateStepButton();
-  try { localStorage.setItem('vrg3d-v2', JSON.stringify(settings)); } catch {}
+  try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {}
 };
 $('btnWalk').onclick = () => { if (app.state === 'DONE') walk.left = 1; };
 // 定位漂移時，以目前站的位置重新開始；已展開的場景會先收掉
@@ -1616,14 +1664,14 @@ for (const [id, key] of [['sRelief', 'relief'], ['sSize', 'size'], ['sDist', 'di
     show();
     if (key === 'dist' && cloud) placeAnchor();
     if ((key === 'size' || key === 'relief') && cloud?.depth) buildScene();
-    try { localStorage.setItem('vrg3d-v2', JSON.stringify(settings)); } catch {}
+    try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {}
   };
 }
 addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', resize);
 
 if (!isSecureContext) $('startMsg').textContent = '目前不是 HTTPS 連線，瀏覽器會封鎖相機。請改用 https:// 網址（例如 GitHub Pages）。';
-if (DEBUG) window.__vrg = { walkedOut, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
+if (DEBUG) window.__vrg = { walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
 </script>
 </body>
 </html>
