@@ -130,6 +130,7 @@ const CFG = {
     low: { name: '流暢', particles: 110 * 110, dpr: 1.2, extra: 7000, step: 3 },
     mid: { name: '標準', particles: 160 * 160, dpr: 1.6, extra: 14000, step: 2 },
     high: { name: '高', particles: 230 * 230, dpr: 2, extra: 24000, step: 2 },
+    ultra: { name: '超高', particles: 330 * 330, dpr: 2.6, extra: 44000, step: 2 },
   },
   grains: 900,            // 捏住時聚成一團的顆粒數
   grabMs: 700,            // 右手捏合多久觸發抓取
@@ -166,13 +167,15 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'high', fill: false, pinch: 0.24 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'ultra', fill: false, pinch: 0.24 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
   if ('sep' in v1) settings.sep = v1.sep;
   delete v2.dist;                                    // 場景距離改用新的預設值，其他設定沿用
   Object.assign(settings, v2, v3);
+  if (!v3.ultra && settings.quality === 'high') settings.quality = 'ultra';   // 舊的最高畫質升級一次，之後尊重使用者的選擇
+  settings.ultra = true;
   if (!CFG.quality[settings.quality]) settings.quality = 'high';
 } catch {}
 
@@ -1260,7 +1263,7 @@ function resize() {
   view.W = innerWidth; view.H = innerHeight; view.eyeW = view.W / 2;
   document.body.classList.toggle('portrait', view.H > view.W);
   const dpr = Math.min(devicePixelRatio || 1, 2);     // 文字與框線用較高解析度
-  view.glDpr = Math.min(dpr, quality().dpr, view.slow ? 1.3 : 9); // 3D 畫面限制解析度以維持幀率
+  view.glDpr = Math.min(devicePixelRatio || 1, quality().dpr, [9, 1.8, 1.3][view.slow || 0]); // 3D 畫面限制解析度以維持幀率
   if (renderer) { renderer.setPixelRatio(view.glDpr); renderer.setSize(view.W, view.H, false); }
   hudCanvas.width = Math.round(view.W * dpr); hudCanvas.height = Math.round(view.H * dpr);
   view.dpr = dpr;
@@ -1482,8 +1485,15 @@ function buildScene() {
   }
   // 物體後方的背景：從輪廓往物體內側一圈圈擴散，沿用外側背景的深度與顏色，越深越稀疏
   const rings = Math.round(nx * (sides ? 0.35 : 0.14));         // 擴散幾圈；有 AI 側面時墊得更滿，補上兩側都看不到的死角
-  const out = sides ? 6 : 1;                                    // 墊底時往外多取幾格，避開交界處的雜點，拿到真正的背景
-  let ring = rims.map(([x, y, dx, dy]) => { const X = clamp(x + dx * out, 0, nx - 1), Y = clamp(y + dy * out, 0, ny - 1); return [x, y, zs[Y * nx + X], X, Y]; });
+  const out = sides ? Math.round(nx / 28) : 1;                                    // 墊底時往外多取幾格，避開交界處的雜點，拿到真正的背景
+  let ring = rims.map(([x, y, dx, dy]) => {
+    let best = null;                                            // 往外的範圍內挑最遠的一點，避免挑到物體本身
+    for (let k = sides ? Math.ceil(out / 2) : 1; k <= (sides ? out * 2 : 1); k++) {
+      const X = clamp(x + dx * k, 0, nx - 1), Y = clamp(y + dy * k, 0, ny - 1), z = zs[Y * nx + X];
+      if (!best || z > best[2]) best = [x, y, z, X, Y];
+    }
+    return best;
+  });
   if (sides) ring.sort((p, q) => q[2] - p[2]);                  // 最遠的背景優先
   for (let k = 0; k < rings && ring.length; k++) {
     const next = [];
@@ -1802,7 +1812,7 @@ function frame(t) {
   fps += (1000 / Math.max(1, t - lastFrame) - fps) * 0.05; lastFrame = t;
   if (app.state === 'WAIT' && video.videoWidth) setState('SEARCH', app.note);
   if (app.state !== 'DONE' || fps > 26 || fill.busy) view.slowAt = t;
-  else if (!view.slow && t - view.slowAt > 3000) { view.slow = true; resize(); }   // 持續低於 26 fps：自動降低 3D 解析度
+  else if ((view.slow || 0) < 2 && t - view.slowAt > 3000) { view.slow = (view.slow || 0) + 1; view.slowAt = t; resize(); }   // 持續低於 26 fps：3D 解析度降一級，最多兩級
   updatePose(t);                        // 先更新位置，擷取時才會用到最新姿態
   detectHands(t);
   if (app.state === 'COUNTDOWN' && t - app.countStart >= CFG.countStepMs * 3) captureAndProject(app.box);
@@ -1889,7 +1899,7 @@ $('btnCalib').onclick = () => {
 
 const saveSettings = () => { try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {} };
 function setQuality(q) {                                      // 解析度立即生效，粒子數從下一次抓取開始
-  settings.quality = q; view.slow = false;
+  settings.quality = q; view.slow = 0;
   $('btnLite').textContent = '畫質：' + quality().name;
   resize(); saveSettings();
 }
