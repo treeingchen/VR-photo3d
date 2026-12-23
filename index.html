@@ -131,7 +131,7 @@ const CFG = {
     mid: { name: '標準', particles: 160 * 160, dpr: 1.6, extra: 14000, step: 2 },
     high: { name: '高', particles: 230 * 230, dpr: 2, extra: 24000, step: 2 },
   },
-  grains: 1600,           // 捏住時聚成一團的顆粒數
+  grains: 900,            // 捏住時聚成一團的顆粒數
   grabMs: 700,            // 右手捏合多久觸發抓取
   grabBox: 0.56,          // 中央抓取框佔單眼畫面的比例
   expandMs: 1800,         // 飛散 → 聚合 → 展開的總時間
@@ -1277,7 +1277,7 @@ function updateFov() {
 }
 
 const CLOUD_VERT = `
-  #define BALL 0.042          // 光點半徑（公尺，位在鏡頭前 1.2 公尺處）
+  #define BALL 0.028          // 光點半徑（公尺，位在鏡頭前 1.2 公尺處）
   attribute vec3 color, aWorld; attribute vec4 aRnd; attribute float aGap, aExtra;
   uniform mat4 uCapture;    // 擷取瞬間的相機姿態
   uniform mat4 uAnchor;     // 場景在現實空間中的位置與方向
@@ -1325,7 +1325,7 @@ const CLOUD_VERT = `
     gl_Position = projectionMatrix * mv;
     float loose = clamp(uScatter * 1.4, 0.0, 1.0);
     // 聚合時粒子互相重疊成實體表面，飛散與邊緣則縮小成顆粒
-    float size = mix(mix(uSrcGap, BALL * (0.045 + 0.05 * h.w) * step(fract(h.x * 17.3 + h.w * 31.1), uGrain), uBall), aGap, f) * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
+    float size = mix(mix(uSrcGap, BALL * (0.055 + 0.06 * h.w) * step(fract(h.x * 17.3 + h.w * 31.1), uGrain), uBall), aGap, f) * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
     size *= step(edge * f * 0.62, aRnd.z + 0.02);        // 邊緣隨機抽掉粒子，形成顆粒感
     size *= mix(1.0 - min(aExtra, 1.0), 1.0, f) * (aExtra > 1.5 ? uFresh : 1.0);                   // 背景與側面的補充粒子，展開時才長出來
     size *= mix(1.0, 1.0 - 0.6 * inside, f);             // 身邊的粒子縮小，不擋視線也不拖慢畫面
