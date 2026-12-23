@@ -131,7 +131,7 @@ const CFG = {
     mid: { name: '標準', particles: 160 * 160, dpr: 1.6, extra: 14000, step: 2 },
     high: { name: '高', particles: 230 * 230, dpr: 2, extra: 24000, step: 2 },
   },
-  grains: 1600,           // 捏住時聚成一團的白色顆粒數
+  grains: 1600,           // 捏住時聚成一團的顆粒數
   grabMs: 700,            // 右手捏合多久觸發抓取
   grabBox: 0.56,          // 中央抓取框佔單眼畫面的比例
   expandMs: 1800,         // 飛散 → 聚合 → 展開的總時間
@@ -1294,7 +1294,7 @@ const CLOUD_VERT = `
     vec3 breathe = vec3(sin(t * 0.7 + aRnd.x * 6.3), sin(t * 0.9 + aRnd.y * 6.3), sin(t * 0.6 + aRnd.z * 6.3));
 
     // 起點：擷取當下照片在現實中的位置
-    // 握在手上時（uBall = 1）：抽出一部分粒子，聚成一團鬆散的白色小顆粒，中間密、邊緣疏，各自微微飄動
+    // 握在手上時（uBall = 1）：抽出一部分粒子，聚成一團鬆散的亮黃色小顆粒，中間密、邊緣疏，各自微微飄動
     vec3 rect = vec3(uSrc.xy + c * uSrc.zw, -uDist);
     vec4 h = fract(sin(vec4(dot(aRnd, vec4(12.99, 78.23, 37.72, 4.58)), dot(aRnd, vec4(39.35, 11.14, 83.16, 53.42)), dot(aRnd, vec4(73.16, 52.24, 9.15, 31.7)), dot(aRnd, vec4(26.65, 94.67, 61.93, 17.26)))) * 43758.5453);
     float ca = h.x * 6.2832 + uTime * (0.3 + 0.5 * h.w), cz = h.y * 2.0 - 1.0;
@@ -1337,7 +1337,7 @@ const CLOUD_VERT = `
     vColor = color * (1.03 + 0.3 * loose + 0.3 * twinkle * luma) + vec3(0.21, 0.84, 0.70) * scan * 0.7;
     vGlow = (0.04 + 0.4 * max(loose, edge)) * luma + scan * 0.25;
     float ball = uBall * (1.0 - f) * (1.0 - loose);
-    vColor = mix(vColor, vec3(0.6 + 0.4 * fract(h.y * 53.7) + 0.2 * sin(uTime * 4.0 + h.w * 40.0)), ball); vGlow *= 1.0 - ball;   // 白色顆粒，明暗不一並微微閃爍
+    vColor = mix(vColor, mix(vec3(0.95, 0.66, 0.0), vec3(1.0, 0.95, 0.25), clamp(fract(h.y * 53.7) + 0.35 * sin(uTime * 4.0 + h.w * 40.0), 0.0, 1.0)), ball); vGlow *= 1.0 - ball;   // 亮黃色顆粒，明暗不一並微微閃爍
   }`;
 // 圓點：中心不透明（深色也看得見），外圍是疊加式柔光
 const CLOUD_FRAG = `
