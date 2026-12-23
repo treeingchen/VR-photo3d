@@ -71,6 +71,7 @@
   <button id="btnWalk">往前走 1 公尺</button>
   <button id="btnStep"></button>
   <button id="btnLite"></button>
+  <button id="btnFill"></button>
   <button id="btnMode"></button>
   <button id="btnGyro"></button>
   <button id="btnFull">全螢幕</button>
@@ -94,7 +95,7 @@
     <button id="goMock">啟動（Mock：用亮度當深度）</button>
   </div>
   <p id="startMsg"></p>
-  <p>AI 模式第一次使用需要下載模型（數十 MB），建議連 Wi-Fi。影像只在手機上處理，本頁不會上傳。</p>
+  <p>AI 模式第一次使用需要下載模型（數十 MB），建議連 Wi-Fi。面板的「AI 補側面」會再下載約 40 MB，讓 AI 推測並補上照片沒拍到的側面。影像只在手機上處理，本頁不會上傳。</p>
   <p style="font-size:12px">空間定位使用 8th Wall Engine，© 2026 Niantic Spatial, Inc.，依
     <a style="color:#8fd" href="https://github.com/8thwall/engine/blob/main/LICENSE" target="_blank" rel="noopener">XR Engine License Agreement</a>
     使用；該軟體按現狀提供，不附任何擔保。</p>
@@ -111,17 +112,23 @@ const URLS = {
   visionWasm: CDN + '@mediapipe/tasks-vision@0.10.35/wasm',
   handModel: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
   xr: CDN + '@8thwall/engine-binary@1.0.0/dist/xr.js',   // 空間定位（iPhone / Android 皆可）
+  ortLite: CDN + 'onnxruntime-web@1.14.0/dist/',            // 與輕量引擎相同版本
+  inpaint: 'https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64/migan_pipeline_v2.onnx',   // MI-GAN 補圖模型（MIT 授權，28 MB）
   transformers: CDN + '@huggingface/transformers@3.8.1',
   transformersLite: CDN + '@xenova/transformers@2.17.2',   // 記憶體需求約一半的舊版引擎，iPhone 優先使用
 };
 const CFG = {
   depthModel: 'Xenova/depth-anything-small-hf',
-  depthInput: 308,        // 模型輸入邊長，須為 14 的倍數。518 較細緻但慢很多，252 更快
+  depthInput: 392,        // 模型輸入邊長，須為 14 的倍數。越大越細緻、越慢
   aiPages: +new URLSearchParams(location.search).get('pages') || 4096,   // AI 記憶體上限（每頁 64 KB，4096 = 256 MB；實測 128 MB 已足夠）
   aiTimeout: 300000,      // AI 超過此時間（毫秒）就自動改用亮度深度
-  captureMax: 768,        // 擷取圖片的最長邊
-  particles: 150 * 150,   // 粒子總數，依照片比例分配長寬
-  particlesLite: 110 * 110, // 流暢模式的粒子數
+  captureMax: 1024,       // 擷取圖片的最長邊
+  // 畫質：particles 粒子數；dpr 3D 畫面解析度上限；extra 補背景與側面厚度的粒子上限；step 補側面的取樣間隔
+  quality: {
+    low: { name: '流暢', particles: 110 * 110, dpr: 1.2, extra: 7000, step: 3 },
+    mid: { name: '標準', particles: 160 * 160, dpr: 1.6, extra: 14000, step: 2 },
+    high: { name: '高', particles: 230 * 230, dpr: 2, extra: 24000, step: 2 },
+  },
   grabMs: 500,            // 右手捏合多久觸發抓取
   grabBox: 0.56,          // 中央抓取框佔單眼畫面的比例
   expandMs: 1800,         // 飛散 → 聚合 → 展開的總時間
@@ -129,7 +136,6 @@ const CFG = {
   nearDist: 1.0,          // 照片中最近的東西，離擷取時的站立位置多遠（公尺）
   roomDepth: 3.0,         // 不論照片拍得多遠，正前方主要表面都調整到離拍攝點這麼遠（公尺）
   photoTan: 0.65,         // 假設的照片視角（半角正切值，0.65 約等於 66 度）
-  extraMax: 14000,        // 補背景與側面厚度的額外粒子上限
   eyeHeight: 1.5,         // 沒有空間定位時假設的眼睛高度（公尺）
   trackTimeout: 25000,    // 空間定位超過此時間仍無法啟動，就改用備援模式
   walkSpeed: 0.9,         // 備援模式：捏合或踏步的前進速度（公尺/秒）
@@ -152,16 +158,18 @@ const DEBUG = new URLSearchParams(location.search).has('debug'); // 網址加 ?d
 
 const $ = id => document.getElementById(id);
 const video = $('video'), glCanvas = $('gl'), hudCanvas = $('hud'), hud = hudCanvas.getContext('2d');
+const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, lite: false };
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: 0.4, step: true, quality: 'high', fill: false };
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
   if ('sep' in v1) settings.sep = v1.sep;
   delete v2.dist;                                    // 場景距離改用新的預設值，其他設定沿用
   Object.assign(settings, v2, v3);
+  if (!CFG.quality[settings.quality]) settings.quality = 'high';
 } catch {}
 
 /* =====================================================================
@@ -576,19 +584,9 @@ function boxBlur(src, w, h, r) {
  * 手機的支援程度差很多，所以準備三種執行方式依序嘗試。
  * 每種都用全新的 Worker：執行庫初始化失敗過一次，在同一個 Worker 內就無法再啟動。
  * ------------------------------------------------------------------- */
-const workerSource = `
-let pipe = null, T = null;
-const files = {};
+const CAP_LITE = `
 const grab = async url => { const r = await fetch(url); if (!r.ok) throw new Error('下載失敗 ' + r.status); return r; };
 const blobURL = (data, type) => URL.createObjectURL(new Blob([data], { type }));
-/* 執行庫預設向系統預留 4 GB（65536 頁，每頁 64 KB）記憶體，iPhone 會直接回報 Out of memory。
- * 以下兩個函式把上限改成模型實際需要的大小。 */
-async function capThreaded(base, pages) {       // 新版引擎：記憶體由 JS 建立，改 JS 的上限
-  const src = await (await grab(base + 'ort-wasm-simd-threaded.jsep.mjs')).text();
-  const out = src.replace(/maximum:\s*65536/g, 'maximum:' + pages);
-  if (out === src) throw new Error('無法調整記憶體上限');
-  return { mjs: blobURL(out, 'text/javascript'), wasm: base + 'ort-wasm-simd-threaded.jsep.wasm' };
-}
 async function capLite(base, pages) {           // 輕量引擎：上限寫在 wasm 的 memory 區段（編號 5）
   const b = new Uint8Array(await (await grab(base + 'ort-wasm-simd.wasm')).arrayBuffer());
   let i = 8;
@@ -605,7 +603,19 @@ async function capLite(base, pages) {           // 輕量引擎：上限寫在 w
     i = end;
   }
   throw new Error('無法調整記憶體上限');
+}`;
+const workerSource = `
+let pipe = null, T = null;
+const files = {};
+/* 執行庫預設向系統預留 4 GB（65536 頁，每頁 64 KB）記憶體，iPhone 會直接回報 Out of memory。
+ * 以下兩個函式把上限改成模型實際需要的大小。 */
+async function capThreaded(base, pages) {       // 新版引擎：記憶體由 JS 建立，改 JS 的上限
+  const src = await (await grab(base + 'ort-wasm-simd-threaded.jsep.mjs')).text();
+  const out = src.replace(/maximum:\s*65536/g, 'maximum:' + pages);
+  if (out === src) throw new Error('無法調整記憶體上限');
+  return { mjs: blobURL(out, 'text/javascript'), wasm: base + 'ort-wasm-simd-threaded.jsep.wasm' };
 }
+${CAP_LITE}
 async function load(cfg) {
   T = await import(cfg.url);
   T.env.allowLocalModels = false;
@@ -653,7 +663,7 @@ async function handle(m) {
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 const AI_WAYS = {
   lite: { name: '輕量 WASM', url: URLS.transformersLite, lite: true },
-  mini: { name: '最小記憶體 WASM', url: URLS.transformersLite, lite: true, pages: 2048 },
+  mini: { name: '最小記憶體 WASM', url: URLS.transformersLite, lite: true, pages: 2048, input: 308 },
   gpu: { name: 'WebGPU', url: URLS.transformers, device: 'webgpu' },
   wasm: { name: 'WASM', url: URLS.transformers, device: 'wasm' },
 };
@@ -707,7 +717,7 @@ function startWorker(way) {
   ai.progress = `載入 AI 模型中（${AI_WAYS[way].name}）`;
   const url = URL.createObjectURL(new Blob([workerSource], { type: 'text/javascript' }));
   const w = ai.worker = new Worker(url, { type: 'module' });
-  return ask(w, { type: 'load', cfg: { pages: CFG.aiPages, ...AI_WAYS[way], model: CFG.depthModel, input: CFG.depthInput } }).then(() => {
+  return ask(w, { type: 'load', cfg: { pages: CFG.aiPages, input: CFG.depthInput, ...AI_WAYS[way], model: CFG.depthModel } }).then(() => {
     URL.revokeObjectURL(url);
     store.set('vrg3d-ai2-trying', null);
     ai.progress = '';
@@ -755,6 +765,197 @@ function estimateDepthAI(photo) {
   });
   aiQueue = job.catch(() => {});
   return job;
+}
+
+/* =====================================================================
+ * 5.4 AI 補側面（選用）
+ *   照片只拍到正面，從旁邊看會有空洞。作法：
+ *   (1) 把粒子場景從左、右側面各「拍」一張，得到有空洞的圖
+ *   (2) MI-GAN 依周圍內容把空洞畫滿
+ *   (3) 對補好的圖再算一次景深，與已知部分對齊
+ *   (4) 把新畫出來的部分換算成真實座標的粒子，加入場景
+ *   全部在手機上執行，照片不會上傳。離原照片太遠的部分 AI 容易亂畫，所以只取靠近已知內容的範圍。
+ * ===================================================================== */
+const fillSource = `
+${CAP_LITE}
+const N = 512, TAN = 0.65, REACH = 70;       // 側面圖的邊長、視角、最多補到離已知內容幾個像素
+let session = null, S = null, V = null;
+async function load(m) {
+  importScripts(m.ort + 'ort.min.js');
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.wasmPaths = await capLite(m.ort, m.pages);
+  let r; const cache = await self.caches?.open('vrg-models').catch(() => null);
+  r = await cache?.match(m.model);
+  if (!r) { r = await grab(m.model); await cache?.put(m.model, r.clone()).catch(() => {}); }
+  session = await ort.InferenceSession.create(new Uint8Array(await r.arrayBuffer()), { executionProviders: ['wasm'] });
+}
+/** 收下場景粒子，先去掉前後景交界處懸空的雜點 */
+function start(m) {
+  const { nx, ny, zs } = m, keep = [];
+  for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
+    let lo = 1e9, hi = 0;
+    for (let b = Math.max(0, y - 1); b <= Math.min(ny - 1, y + 1); b++) for (let a = Math.max(0, x - 1); a <= Math.min(nx - 1, x + 1); a++) { const z = zs[b * nx + a]; if (z < lo) lo = z; if (z > hi) hi = z; }
+    if (zs[i] < lo * 1.12 || zs[i] > hi / 1.12) keep.push(i);
+  }
+  const pts = new Float32Array(keep.length * 4), col = new Uint8Array(keep.length * 3);
+  keep.forEach((i, k) => { for (let c = 0; c < 3; c++) { pts[k * 4 + c] = m.world[i * 3 + c]; col[k * 3 + c] = m.color[i * 3 + c]; } pts[k * 4 + 3] = m.gap[i]; });
+  S = { ...m, parts: [{ pts, col }] };
+}
+/** 從側面看場景：回傳補好洞的圖 */
+async function view(yaw) {
+  const cs = Math.cos(yaw), sn = Math.sin(yaw), P = S.pivot, ex = sn * P, ez = -P + cs * P, eye = S.eye;
+  const Z = new Float32Array(N * N).fill(1e9), I = new Uint8Array(N * N * 3);
+  for (const { pts, col } of S.parts) for (let k = 0, n = pts.length / 4; k < n; k++) {
+    const dx = pts[k * 4] - ex, dy = pts[k * 4 + 1] - eye, dz = pts[k * 4 + 2] - ez;
+    const x = cs * dx - sn * dz, z = -(sn * dx + cs * dz);
+    if (z < 0.15) continue;
+    const u = (x / z / TAN + 1) / 2 * N, v = (1 - dy / z / TAN) / 2 * N, r = Math.min(9, Math.max(0.7, pts[k * 4 + 3] * 1.6 / z / TAN * N / 4));
+    const x0 = Math.max(0, Math.round(u - r)), x1 = Math.min(N - 1, Math.round(u + r)), y1 = Math.min(N - 1, Math.round(v + r));
+    for (let b = Math.max(0, Math.round(v - r)); b <= y1; b++) for (let a = x0; a <= x1; a++) {
+      const j = b * N + a;
+      if (z < Z[j]) { Z[j] = z; I[j * 3] = col[k * 3]; I[j * 3 + 1] = col[k * 3 + 1]; I[j * 3 + 2] = col[k * 3 + 2]; }
+    }
+  }
+  // 已知區域：去掉零星小塊，再往內縮 2 像素，避免邊緣雜色被 AI 當成內容
+  let known = Uint8Array.from(Z, z => z < 1e8 ? 1 : 0);
+  const seen = new Uint8Array(N * N), stack = [];
+  for (let i = 0; i < N * N; i++) if (known[i] && !seen[i]) {
+    const blob = [i]; seen[i] = 1; stack.push(i);
+    while (stack.length) {
+      const j = stack.pop(), x = j % N;
+      for (const q of [x > 0 ? j - 1 : -1, x < N - 1 ? j + 1 : -1, j - N, j + N]) if (q >= 0 && q < N * N && known[q] && !seen[q]) { seen[q] = 1; stack.push(q); blob.push(q); }
+    }
+    if (blob.length < 400) for (const j of blob) known[j] = 0;
+  }
+  for (let t = 0; t < 2; t++) {
+    const k = known.slice();
+    for (let y = 0, i = 0; y < N; y++) for (let x = 0; x < N; x++, i++)
+      if (known[i] && ((x > 0 && !known[i - 1]) || (x < N - 1 && !known[i + 1]) || (y > 0 && !known[i - N]) || (y < N - 1 && !known[i + N]))) k[i] = 0;
+    known = k;
+  }
+  if (known.reduce((a, b) => a + b, 0) < N * N * 0.08) throw new Error('側面可用的內容太少');
+  const chw = new Uint8Array(N * N * 3), mask = new Uint8Array(N * N);
+  for (let i = 0; i < N * N; i++) { mask[i] = known[i] * 255; for (let c = 0; c < 3; c++) chw[c * N * N + i] = I[i * 3 + c]; }
+  const out = (await session.run({ image: new ort.Tensor('uint8', chw, [1, 3, N, N]), mask: new ort.Tensor('uint8', mask, [1, 1, N, N]) })).result.data;
+  const rgba = new Uint8ClampedArray(N * N * 4);
+  for (let i = 0; i < N * N; i++) { for (let c = 0; c < 3; c++) rgba[i * 4 + c] = out[c * N * N + i]; rgba[i * 4 + 3] = 255; }
+  V = { cs, sn, ex, ez, Z, known, rgba };
+  return { type: 'view', rgba: rgba.slice(), size: N };
+}
+function blur(a, r) {
+  const o = new Float32Array(N * N);
+  for (let y = 0; y < N; y++) { let s = 0; for (let x = -r; x <= r; x++) s += a[y * N + Math.min(N - 1, Math.max(0, x))]; for (let x = 0; x < N; x++) { o[y * N + x] = s / (2 * r + 1); s += a[y * N + Math.min(N - 1, x + r + 1)] - a[y * N + Math.max(0, x - r)]; } }
+  const p = new Float32Array(N * N);
+  for (let x = 0; x < N; x++) { let s = 0; for (let y = -r; y <= r; y++) s += o[Math.min(N - 1, Math.max(0, y)) * N + x]; for (let y = 0; y < N; y++) { p[y * N + x] = s / (2 * r + 1); s += o[Math.min(N - 1, y + r + 1) * N + x] - o[Math.max(0, y - r) * N + x]; } }
+  return p;
+}
+/** 用補好的圖的景深，把新畫出來的像素變成粒子 */
+function lift({ depth, width, height }) {
+  const { cs, sn, ex, ez, Z, known, rgba } = V, d = new Float32Array(N * N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {          // 雙線性放大到 N
+    const fx = Math.min(width - 1.001, Math.max(0, (x + 0.5) / N * width - 0.5)), fy = Math.min(height - 1.001, Math.max(0, (y + 0.5) / N * height - 0.5));
+    const a = fx | 0, b = fy | 0, p = fx - a, q = fy - b, i = b * width + a;
+    d[y * N + x] = (depth[i] * (1 - p) + depth[i + 1] * p) * (1 - q) + (depth[i + width] * (1 - p) + depth[i + width + 1] * p) * q;
+  }
+  // 模型輸出只有相對值：以已知像素做穩健線性擬合，換成真實距離的倒數
+  const X = [], Y = [];
+  for (let i = 0; i < N * N; i += 7) if (known[i]) { X.push(d[i]); Y.push(1 / Z[i]); }
+  let W = new Float32Array(X.length).fill(1), a = 0, b = 0;
+  for (let t = 0; t < 5; t++) {
+    let sw = 0, sx = 0, sy = 0, xx = 0, xy = 0;
+    for (let i = 0; i < X.length; i++) { const w = W[i]; sw += w; sx += w * X[i]; sy += w * Y[i]; xx += w * X[i] * X[i]; xy += w * X[i] * Y[i]; }
+    a = (sw * xy - sx * sy) / (sw * xx - sx * sx || 1e-9); b = (sy - a * sx) / sw;
+    const e = X.map((x, i) => Math.abs(a * x + b - Y[i])), med = e.slice().sort((p, q) => p - q)[e.length >> 1] + 1e-6;
+    W = Float32Array.from(e, v => 1 / (1 + (v / med) ** 2) ** 2);
+  }
+  // 每個空洞像素找最近的已知像素（兩次掃描），把該處的誤差平滑帶進來，接縫才不會斷開
+  const src = new Int32Array(N * N).fill(-1);
+  for (let i = 0; i < N * N; i++) if (known[i]) src[i] = i;
+  const dist2 = (i, j) => { const x = i % N - j % N, y = (i / N | 0) - (j / N | 0); return x * x + y * y; };
+  const relax = (i, j) => { if (src[j] >= 0 && (src[i] < 0 || dist2(i, src[j]) < dist2(i, src[i]))) src[i] = src[j]; };
+  for (let y = 0, i = 0; y < N; y++) for (let x = 0; x < N; x++, i++) { if (x) relax(i, i - 1); if (y) { relax(i, i - N); if (x) relax(i, i - N - 1); if (x < N - 1) relax(i, i - N + 1); } }
+  for (let y = N - 1, i = N * N - 1; y >= 0; y--) for (let x = N - 1; x >= 0; x--, i--) { if (x < N - 1) relax(i, i + 1); if (y < N - 1) { relax(i, i + N); if (x) relax(i, i + N - 1); if (x < N - 1) relax(i, i + N + 1); } }
+  let err = Float32Array.from(src, j => 1 / Z[j] - (a * d[j] + b));
+  err = blur(blur(err, 5), 5);
+  const pts = [], col = [], { step, nx, ny, zs, tx, ty, eye } = S;
+  for (let y = 0; y < N; y += step) for (let x = 0; x < N; x += step) {
+    const i = y * N + x; if (known[i]) continue;
+    const far = Math.sqrt(dist2(i, src[i]));
+    let z = 1 / Math.min(1 / 0.35, Math.max(1 / 14, a * d[i] + b + err[i] * Math.exp(-far / 40)));
+    const vx = ((x + 0.5) / N * 2 - 1) * TAN, vy = (1 - (y + 0.5) / N * 2) * TAN;
+    if (vy < 0) z = Math.min(z, eye / -vy);                         // 不低於地板
+    const wx = cs * vx * z - sn * z + ex, wz = -sn * vx * z - cs * z + ez, wy = vy * z + eye;
+    // 正面看時不能擋住照片原本的內容
+    if (wz < -0.1) {
+      const u = Math.floor((wx / -wz / tx + 1) / 2 * nx), v = Math.floor((1 - (wy - eye) / -wz / ty) / 2 * ny);
+      const inside = u >= 0 && v >= 0 && u < nx && v < ny;
+      if (inside && -wz < zs[v * nx + u] * 1.03) continue;
+      // 物體正後方的空洞四周都是已知內容，可以補滿；照片範圍外只補靠近的部分
+      if (far > (inside ? REACH * 3 : REACH * (0.75 + 0.25 * Math.random()))) continue;
+    } else continue;
+    pts.push(wx, wy, wz, 2 * TAN / N * step * z); col.push(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]);
+  }
+  const part = { pts: Float32Array.from(pts), col: Uint8Array.from(col) };
+  S.parts.push(part);
+  return { type: 'part', pts: part.pts.slice(), col: part.col.slice() };
+}
+onmessage = async ({ data: m }) => {
+  try {
+    if (m.type === 'load') {
+      const beat = setInterval(() => postMessage({ type: 'progress', total: 0 }), 5000);   // 下載較久時回報仍在進行
+      try { await load(m); } finally { clearInterval(beat); }
+      postMessage({ type: 'ready' });
+    }
+    else if (m.type === 'start') { start(m); postMessage({ type: 'ready' }); }
+    else if (m.type === 'view') postMessage(await view(m.yaw));
+    else postMessage(lift(m));
+  } catch (e) { postMessage({ type: 'error', message: String(e?.message || e) }); }
+};`;
+
+const fill = { job: 0, worker: null, busy: false, note: '', until: 0, error: '' };
+function stopFill() { fill.worker?.terminate(); fill.worker = null; fill.busy = false; store.set('vrg3d-filling', null); }
+/** 場景展開後在背景補側面，補好一側就先加進場景 */
+async function generateSides() {
+  if (!settings.fill || !cloud?.base || app.state !== 'DONE') return;
+  if (!app.useAI) { fill.note = 'AI 補側面需要切換到 AI 模式'; fill.until = performance.now() + 4000; return; }
+  const id = ++fill.job, c = cloud, alive = () => id === fill.job && cloud === c;
+  stopFill();
+  fill.busy = true; fill.error = '';
+  store.set('vrg3d-filling', '1');                              // 若頁面因記憶體不足被關閉，下次會自動關掉此功能
+  try {
+    const url = URL.createObjectURL(new Blob([fillSource], { type: 'text/javascript' })), w = fill.worker = new Worker(url);
+    fill.note = 'AI 補側面：準備模型（首次需下載約 40 MB）';
+    await ask(w, { type: 'load', ort: URLS.ortLite, model: URLS.inpaint, pages: 8192 });
+    URL.revokeObjectURL(url);
+    if (!alive()) return;
+    c.sides = null;
+    const { zs, world, color, gap, tx, ty, main, S, eye } = c.base;
+    await ask(w, { type: 'start', nx: c.nx, ny: c.ny, zs, world, color, gap, tx, ty, eye, pivot: main * 0.8, step: quality().step });
+    const parts = [];
+    for (const [k, yaw] of [-0.45, 0.45].entries()) {
+      fill.note = `AI 補側面：${k ? '右' : '左'}側生成中（${k + 1}/2）`;
+      const v = await ask(w, { type: 'view', yaw });
+      if (!alive()) return;
+      const cv = document.createElement('canvas'); cv.width = cv.height = v.size;
+      cv.getContext('2d', { willReadFrequently: true }).putImageData(new ImageData(v.rgba, v.size, v.size), 0, 0);
+      const depth = await estimateDepthAI(cv);
+      if (!alive()) return;
+      const part = await ask(w, { type: 'lift', depth: depth.data, width: depth.width, height: depth.height });
+      if (!alive()) return;
+      parts.push(part);
+      c.sides = { parts, S };
+      c.fresh = part.col.length / 3; c.freshAt = performance.now();   // 只有新的這一側淡入
+      buildScene();
+    }
+    fill.note = `側面已補上（新增 ${(parts.reduce((n, p) => n + p.col.length / 3, 0) / 1000).toFixed(0)} 千顆粒子）`;
+  } catch (e) {
+    if (!alive()) return;
+    console.warn('AI 補側面失敗', e);
+    fill.error = String(e?.message || e).slice(0, 120);
+    fill.note = 'AI 補側面失敗，保留原場景';
+  } finally {
+    if (id === fill.job) { stopFill(); fill.until = performance.now() + 4000; }
+  }
 }
 
 /* =====================================================================
@@ -1033,7 +1234,7 @@ function resize() {
   view.W = innerWidth; view.H = innerHeight; view.eyeW = view.W / 2;
   document.body.classList.toggle('portrait', view.H > view.W);
   const dpr = Math.min(devicePixelRatio || 1, 2);     // 文字與框線用較高解析度
-  view.glDpr = Math.min(dpr, settings.lite ? 1.2 : 1.6); // 3D 畫面限制解析度以維持幀率
+  view.glDpr = Math.min(dpr, quality().dpr, view.slow ? 1.3 : 9); // 3D 畫面限制解析度以維持幀率
   if (renderer) { renderer.setPixelRatio(view.glDpr); renderer.setSize(view.W, view.H, false); }
   hudCanvas.width = Math.round(view.W * dpr); hudCanvas.height = Math.round(view.H * dpr);
   view.dpr = dpr;
@@ -1056,7 +1257,7 @@ const CLOUD_VERT = `
   uniform vec4 uSrc;        // 照片原位置：中心 x,y 與寬,高（公尺，相機座標）
   uniform vec3 uHead;       // 使用者頭部位置
   uniform vec3 uPull;       // 從照片中心指向捏合點
-  uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist;
+  uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist, uSides, uFresh;
   varying vec3 vColor; varying float vGlow;
   void main() {
     vec2 c = position.xy - 0.5;
@@ -1069,7 +1270,7 @@ const CLOUD_VERT = `
 
     // 終點：每顆粒子在現實空間的實際座標（公尺）；邊緣粒子較稀疏、會漂浮呼吸
     vec2 q = pow(abs(c) * 2.0, vec2(5.0));
-    float edge = smoothstep(0.72, 1.0, pow(q.x + q.y, 0.2) + (aRnd.x - 0.5) * 0.2);
+    float edge = smoothstep(0.72, 1.0, pow(q.x + q.y, 0.2) + (aRnd.x - 0.5) * 0.2) * (1.0 - 0.75 * uSides);   // 側面補上後，邊緣不再散開
     vec3 dst = aWorld + aGap * (edge * (dir * (2.0 + 9.0 * aRnd.w) + breathe * 2.0) + breathe * 0.1);
     dst = (uAnchor * vec4(dst, 1.0)).xyz;
 
@@ -1093,7 +1294,7 @@ const CLOUD_VERT = `
     // 聚合時粒子互相重疊成實體表面，飛散與邊緣則縮小成顆粒
     float size = mix(uSrcGap, aGap, f) * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
     size *= step(edge * f * 0.62, aRnd.z + 0.02);        // 邊緣隨機抽掉粒子，形成顆粒感
-    size *= mix(1.0 - aExtra, 1.0, f);                   // 背景與側面的補充粒子，展開時才長出來
+    size *= mix(1.0 - min(aExtra, 1.0), 1.0, f) * (aExtra > 1.5 ? uFresh : 1.0);                   // 背景與側面的補充粒子，展開時才長出來
     size *= mix(1.0, 1.0 - 0.6 * inside, f);             // 身邊的粒子縮小，不擋視線也不拖慢畫面
     gl_PointSize = size <= 0.0 ? 0.0 : clamp(size * uPx / max(-mv.z, 0.05), 1.5, uPx * 0.08);
 
@@ -1117,7 +1318,7 @@ const CLOUD_FRAG = `
 /** 將照片取樣成粒子；所有動畫都在 GPU 上算，CPU 每幀只更新幾個數值 */
 function createCloud(photo, box, pullAt) {
   clearCloud();
-  const aspect = photo.width / photo.height, count = settings.lite ? CFG.particlesLite : CFG.particles;
+  const aspect = photo.width / photo.height, count = quality().particles;
   const nx = Math.max(8, Math.round(Math.sqrt(count * aspect))), ny = Math.max(8, Math.round(count / nx));
   const small = document.createElement('canvas'); small.width = nx; small.height = ny;
   const ctx = small.getContext('2d', { willReadFrequently: true });
@@ -1142,7 +1343,7 @@ function createCloud(photo, box, pullAt) {
   const mat = new THREE.ShaderMaterial({
     vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
     uniforms: { uSrc: u(new THREE.Vector4()), uPull: u(new THREE.Vector3()), uHead: u(new THREE.Vector3()), uCapture: u(new THREE.Matrix4()), uAnchor: u(new THREE.Matrix4()),
-      uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1) },
+      uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uSides: u(0), uFresh: u(1) },
     transparent: true, depthTest: false, depthWrite: false,
     blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,  // 預乘 alpha
   });
@@ -1212,6 +1413,7 @@ function placeAnchor() {
  *  4. 物體後方補上背景粒子，走到旁邊時不會看到破洞
  */
 function buildScene() {
+  const sides = cloud.sides;
   const { nx, ny, col, rnd, depth, aspect, eye } = cloud, n = nx * ny;
   const tx = CFG.photoTan * Math.min(1, aspect), ty = tx / aspect;
   const near = CFG.nearDist, far = near + 1 + settings.relief * 11;
@@ -1225,6 +1427,8 @@ function buildScene() {
     const k = ky(y); if (k < 0) z = Math.min(z, eye / -k);      // 貼齊地板
     zs[i] = z;
   }
+  if (cloud.reliefAt !== undefined && cloud.reliefAt !== settings.relief && cloud.sides) { cloud.sides = null; refillSoon(); return buildScene(); }   // 景深改變，側面要重算
+  cloud.reliefAt = settings.relief;
   const N = [[1, 0], [-1, 0], [0, 1], [0, -1]], EDGE = 1.22;    // 遠近相差 22% 以上視為輪廓
   const extra = [];                                             // [格點, 距離, 顏色來源格點, 明暗]
   const filled = new Uint8Array(n);
@@ -1236,19 +1440,22 @@ function buildScene() {
     if (zb > zs[i] * EDGE) rims.push([x, y, dx, dy, zs[i], zb]);
   }
   // 側面厚度：沿視線往後，正面看不到，走到側邊才看得見
-  for (const [x, y, , , zf, zb] of rims) {
+  if (!sides) for (const [x, y, , , zf, zb] of rims) {
     const depthLen = Math.min(0.35 * S, (zb - zf) * 0.7), gap = 2 * tx / nx * zf, m = Math.min(5, Math.ceil(depthLen / gap / 1.4));
     for (let k = 1; k <= m; k++) extra.push([y * nx + x, zf + depthLen * k / m, y * nx + x, 1 - 0.35 * k / m]);
   }
   // 物體後方的背景：從輪廓往物體內側一圈圈擴散，沿用外側背景的深度與顏色，越深越稀疏
-  let ring = rims.map(([x, y, dx, dy, , zb]) => [x, y, zb, x + dx, y + dy]);
-  for (let k = 0; k < 24 && ring.length; k++) {
+  const rings = Math.round(nx * (sides ? 0.35 : 0.14));         // 擴散幾圈；有 AI 側面時墊得更滿，補上兩側都看不到的死角
+  const out = sides ? 6 : 1;                                    // 墊底時往外多取幾格，避開交界處的雜點，拿到真正的背景
+  let ring = rims.map(([x, y, dx, dy]) => { const X = clamp(x + dx * out, 0, nx - 1), Y = clamp(y + dy * out, 0, ny - 1); return [x, y, zs[Y * nx + X], X, Y]; });
+  if (sides) ring.sort((p, q) => q[2] - p[2]);                  // 最遠的背景優先
+  for (let k = 0; k < rings && ring.length; k++) {
     const next = [];
     for (const [x, y, zb, bx, by] of ring) {
       const i = y * nx + x;
       if (filled[i] || zs[i] * EDGE > zb) continue;
       filled[i] = 1;
-      if (Math.random() > (k - 12) / 12) {
+      if (Math.random() > (sides ? 0 : (k / rings - 0.5) * 2)) {
         // 在來源附近隨機取色，避免拖出條紋
         let c = clamp(by + (Math.random() * 7 - 3 | 0), 0, ny - 1) * nx + clamp(bx + (Math.random() * 7 - 3 | 0), 0, nx - 1);
         if (Math.abs(zs[c] / zb - 1) > 0.15) c = by * nx + bx;
@@ -1259,14 +1466,15 @@ function buildScene() {
     }
     ring = next;
   }
-  const most = settings.lite ? CFG.extraMax / 2 : CFG.extraMax;
+  const most = quality().extra;
   if (extra.length > most) {                                    // 太多時平均抽掉
     const keep = most / extra.length;
     let acc = 0; const out = extra.filter(() => (acc += keep) >= 1 && (acc -= 1, true));
     extra.length = 0; extra.push(...out);
   }
 
-  const total = n + extra.length, geo = new THREE.BufferGeometry();
+  const more = sides ? sides.parts.reduce((k, p) => k + p.col.length / 3, 0) : 0;
+  const total = n + extra.length + more, geo = new THREE.BufferGeometry();
   const pos = new Float32Array(total * 3), color = new Uint8Array(total * 3), r4 = new Float32Array(total * 4),
         w = new Float32Array(total * 3), gap = new Float32Array(total), ex = new Float32Array(total);
   r4.set(rnd); color.set(col);
@@ -1288,6 +1496,22 @@ function buildScene() {
     for (let k = 0; k < 3; k++) color[j * 3 + k] = col[c * 3 + k] * shade;
     for (let k = 0; k < 4; k++) r4[j * 4 + k] = Math.random();
   });
+  cloud.base = { zs, world: w.slice(0, n * 3), color: color.slice(0, n * 3), gap: gap.slice(0, n), tx, ty, S, eye, main: 1 / (m / near + (1 - m) / far) * S };
+  if (sides) {                                                  // AI 補的側面：座標已算好，只需跟著場景大小縮放
+    let j = n + extra.length; const k = S / sides.S;
+    for (const { pts, col: c } of sides.parts) for (let i = 0; i < c.length / 3; i++, j++) {
+      for (let a = 0; a < 3; a++) { color[j * 3 + a] = c[i * 3 + a]; pos[j * 3 + a] = 0.2 + 0.6 * Math.random(); }
+      w[j * 3] = pts[i * 4] * k; w[j * 3 + 1] = Math.max(0, eye + (pts[i * 4 + 1] - eye) * k); w[j * 3 + 2] = pts[i * 4 + 2] * k;
+      gap[j] = pts[i * 4 + 3] * k; ex[j] = j >= total - cloud.fresh ? 2 : 1;
+      for (let a = 0; a < 4; a++) r4[j * 4 + a] = Math.random();
+    }
+  }
+  if (sides) for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {   // 後方已補滿，隱藏前後景交界處懸空的雜點
+    let lo = zs[i], hi = lo;
+    for (const [dx, dy] of N) { const X = x + dx, Y = y + dy; if (X >= 0 && Y >= 0 && X < nx && Y < ny) { const z = zs[Y * nx + X]; if (z < lo) lo = z; if (z > hi) hi = z; } }
+    if (zs[i] > lo * 1.08 && zs[i] < hi / 1.08) gap[i] = 0;
+  }
+  cloud.u.uSides.value = sides ? 1 : 0;
   for (const [name, arr, size, norm] of [['position', pos, 3], ['color', color, 3, true], ['aRnd', r4, 4], ['aWorld', w, 3], ['aGap', gap, 1], ['aExtra', ex, 1]])
     geo.setAttribute(name, new THREE.BufferAttribute(arr, size, norm));
   geo.setIndex(new THREE.BufferAttribute(new Uint32Array(total), 1).setUsage(THREE.DynamicDrawUsage));
@@ -1318,6 +1542,9 @@ function walkedOut() {
   return rel.z < 0 && -rel.z > cloud.back[clamp(x, 0, cloud.nx - 1)] + 0.5;
 }
 
+let refillTimer = 0;
+function refillSoon() { clearTimeout(refillTimer); refillTimer = setTimeout(generateSides, 1200); }
+
 function sortCloud(force) {
   if (!cloud?.total) return;
   const p = camera.position;
@@ -1338,6 +1565,7 @@ function sortCloud(force) {
 }
 
 function clearCloud() {
+  if (cloud) { fill.job++; stopFill(); fill.note = ''; clearTimeout(refillTimer); }
   resetWalk();
   if (!cloud) return;
   scene.remove(cloud.points);
@@ -1354,6 +1582,7 @@ function animateCloud(now) {
   u.uPx.value = view.H * view.glDpr / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
   u.uAlpha.value = 1;
   u.uHead.value.copy(camera.position);
+  u.uFresh.value = cloud.freshAt ? smooth((now - cloud.freshAt) / 1500) : 1;
   const HOVER = 0.42;                                           // 等待深度時的鬆散程度
   if (cloud.held) followHand(now);
   if (app.state === 'HELD') { cloud.form = 0; cloud.scatter += (0.25 - cloud.scatter) * 0.08; }
@@ -1365,7 +1594,7 @@ function animateCloud(now) {
     // 前 28% 炸開到最大，之後隨聚合逐漸歸零
     cloud.scatter = p < 0.28 ? cloud.from + (1 - cloud.from) * (1 - (1 - p / 0.28) ** 3) : 1 - smooth((p - 0.28) / 0.72);
     cloud.form = clamp((p - 0.16) / 0.84, 0, 1);
-    if (p >= 1) { setState('DONE', app.note); store.set('vrg3d-live', '1'); }
+    if (p >= 1) { setState('DONE', app.note); store.set('vrg3d-live', '1'); generateSides(); }
   } else if (app.state === 'DONE') { cloud.form = 1; cloud.scatter = 0; }
   else if (app.state === 'COLLAPSE') {
     const p = clamp(t / CFG.collapseMs, 0, 1);
@@ -1495,7 +1724,8 @@ function drawEyeHud(now) {
     : shaky && app.state === 'SEARCH' && world.ready() ? '定位不穩，請看向有花紋的地方'
     : app.state !== 'DONE' ? ''
     : shaky ? '定位不穩，場景可能跟著移動。請放慢，看向有紋理的地方'
-    : walkedOut() ? '已走到場景背後，請往回走' : '';
+    : walkedOut() ? '已走到場景背後，請往回走'
+    : fill.busy || now < fill.until ? fill.note : '';
   hud.globalAlpha = app.state === 'DONE' && !alert ? 1 - smooth((now - app.since - 4000) / 800) : 1;
   if (calib.from) pill('校正中：直走 1 公尺，再輕觸螢幕', W / 2, H * 0.13, u * 4.6, W * .8);
   else if (!alert || app.state !== 'DONE') pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
@@ -1531,6 +1761,8 @@ function loop() { requestAnimationFrame(loop); frame(performance.now()); }   // 
 function frame(t) {
   fps += (1000 / Math.max(1, t - lastFrame) - fps) * 0.05; lastFrame = t;
   if (app.state === 'WAIT' && video.videoWidth) setState('SEARCH', app.note);
+  if (app.state !== 'DONE' || fps > 26 || fill.busy) view.slowAt = t;
+  else if (!view.slow && t - view.slowAt > 3000) { view.slow = true; resize(); }   // 持續低於 26 fps：自動降低 3D 解析度
   updatePose(t);                        // 先更新位置，擷取時才會用到最新姿態
   detectHands(t);
   if (app.state === 'COUNTDOWN' && t - app.countStart >= CFG.countStepMs * 3) captureAndProject(app.box);
@@ -1615,18 +1847,28 @@ $('btnCalib').onclick = () => {
   calib.from = stab.out.clone(); $('btnCalib').textContent = '走 1 公尺後按這裡';
 };
 
-function updateLiteButton() { $('btnLite').textContent = '流暢模式：' + (settings.lite ? '開' : '關'); }
-function setLite(on) {
-  settings.lite = on; updateLiteButton(); resize();
-  try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {}
+const saveSettings = () => { try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {} };
+function setQuality(q) {                                      // 解析度立即生效，粒子數從下一次抓取開始
+  settings.quality = q; view.slow = false;
+  $('btnLite').textContent = '畫質：' + quality().name;
+  resize(); saveSettings();
 }
-updateLiteButton();
-$('btnLite').onclick = () => setLite(!settings.lite);      // 解析度立即生效，粒子數從下一次抓取開始
+setQuality(settings.quality);
+$('btnLite').onclick = () => { const k = Object.keys(CFG.quality); setQuality(k[(k.indexOf(settings.quality) + 1) % k.length]); };
+function setFill(on) {
+  settings.fill = on; saveSettings();
+  $('btnFill').textContent = 'AI 補側面：' + (on ? '開' : '關');
+  if (!on) { fill.job++; stopFill(); if (cloud?.sides) { cloud.sides = null; buildScene(); } }
+  else if (cloud) generateSides();
+}
+$('btnFill').textContent = 'AI 補側面：' + (settings.fill ? '開' : '關');
+$('btnFill').onclick = () => setFill(!settings.fill);
 // 上次看場景時頁面被系統強制關閉（通常是記憶體不足）：這次自動開啟流暢模式
 const crashed = store.get('vrg3d-live');
 store.set('vrg3d-live', null);
-if (crashed) setLite(true);
-addEventListener('pagehide', () => store.set('vrg3d-live', null));
+if (crashed) setQuality('low');
+if (store.get('vrg3d-filling')) { store.set('vrg3d-filling', null); setFill(false); fill.note = 'AI 補側面上次造成頁面中斷，已先關閉'; }
+addEventListener('pagehide', () => { store.set('vrg3d-live', null); store.set('vrg3d-filling', null); });
 glCanvas.addEventListener('webglcontextlost', () => { diag.lost++; });
 
 function updateStepButton() { $('btnStep').textContent = '踏步前進：' + (settings.step ? '開' : '關'); }
@@ -1665,8 +1907,9 @@ glCanvas.addEventListener('click', e => {
   if (hasCloud() && cx < 0.15 && cy < 0.3) { if (!isMoving()) resetScan('點角落'); return; }
   $('bar').hidden = !$('bar').hidden;
   const log = [`狀況紀錄：${world.on ? '空間定位 ' + world.status : '備援模式（無法偵測走動）'}、${cloud ? `已走 ${walked().toFixed(2)} 公尺` : '尚未展開場景'}、走動比例 ${stab.gain.toFixed(2)}、定位跳動 ${diag.jumps} 次、定位不穩 ${diag.limited} 次、收回 ${diag.resets.length} 次${diag.resets.length ? '（' + diag.resets.slice(-3).join('、') + '）' : ''}、${fps.toFixed(0)} fps`];
-  if (crashed) log.push('上次看場景時頁面被系統關閉，已自動開啟流暢模式');
+  if (crashed) log.push('上次看場景時頁面被系統關閉，已自動改用流暢畫質');
   if (diag.lost) log.push(`顯示晶片重置 ${diag.lost} 次`);
+  if (fill.error || (fill.note && !fill.busy)) log.push(fill.note + (fill.error ? '：' + fill.error : ''));
   if (ai.errors.length) log.push('AI 錯誤紀錄：' + ai.errors.join('；') + '（切到 Mock 再切回 AI 可重試）');
   $('aiLog').hidden = false;
   $('aiLog').textContent = log.join('。');
@@ -1687,7 +1930,7 @@ addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', resize);
 
 if (!isSecureContext) $('startMsg').textContent = '目前不是 HTTPS 連線，瀏覽器會封鎖相機。請改用 https:// 網址（例如 GitHub Pages）。';
-if (DEBUG) window.__vrg = { walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
+if (DEBUG) window.__vrg = { fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
 </script>
 </body>
 </html>
