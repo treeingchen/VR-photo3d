@@ -96,7 +96,7 @@
     <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉頭選方向，<b>放開手指</b>場景就在眼前展開。</li>
     <li><b>走進去：</b>場景會直接在眼前展開、占滿視野，並固定在真實空間。可以前後左右走、蹲下看。</li>
     <li><b>換位置：</b>場景展開後握拳 1 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
-    <li><b>調整距離：</b>場景展開後，單手捏住 0.5 秒，手<b>往前推</b>場景變遠、<b>往回拉</b>變近，放開手指就固定。</li>
+    <li><b>旋轉與距離：</b>場景展開後，單手捏住 0.5 秒。<b>轉動手腕</b>，場景會跟著轉（歪太多會頭暈，握拳重新放置就會擺正）；手<b>往前推</b>場景變遠、<b>往回拉</b>變近，放開手指就固定。</li>
     <li><b>圖卡（建議）：</b>先列印 <a href="card.pdf" target="_blank" style="color:#37d6b0">固定場景用的圖卡</a>（A4、實際大小 100%），貼在場景旁的牆上或地上。看到圖卡時會自動固定場景並校正走動。</li>
     <li><b>校正走動：</b>沒有圖卡、場景會跟著你走時使用。單手<b>比 V</b> 停 1 秒，直走 1 公尺停下，再比一次 V。</li>
     <li><b>收回：</b>舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
@@ -167,6 +167,8 @@ const CFG = {
   fistMs: 900,            // 握拳多久抓起場景
   pushMs: 500,            // 場景展開後捏住多久，開始推拉調整場景距離
   pushGain: 4.2,          // 推拉靈敏度，越大場景移動越多（手臂伸直約移動 2 公尺多）
+  turnGain: 1.8,          // 旋轉靈敏度：手轉 1 度，場景轉幾度
+  levelSnap: 12,          // 放開時傾斜小於幾度，就自動擺回水平
   veeMs: 1000,            // 比 V 多久開始或完成校正走動
   stillAccel: 0.15,       // 加速度低於這個值（m/s²）視為手機靜止
   palmMs: 1500,           // 張開手掌靜止多久收回
@@ -373,7 +375,8 @@ function analyseHand(lm, w, label, prev) {
   }
   // 收回用的手掌要直立且夠大，排除走路時背景被誤認成手
   const upright = lm[9].y < lm[0].y - 0.05 && palm > 0.1;
-  return { lm, tip, label, pinch, fist, point, palmOpen, upright, palm, vee,
+  const gap3 = dist3(w[4], w[8]) / Math.max(dist3(w[0], w[9]), 1e-6);
+  return { lm, tip, label, w, wide: Math.min(gap, gap3), pinch, fist, point, palmOpen, upright, palm, vee,
     pinchAt: { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 }, center: { x: lm[9].x, y: lm[9].y } };
 }
 
@@ -508,8 +511,36 @@ function updateVee(now) {
   if (now - app.veeStart >= CFG.veeMs) { app.veeStart = 0; app.veeArmed = false; toggleCalib(); }
   return true;
 }
+/** 手掌在現實空間中的方向（四元數）：由手腕、食指根部、小指根部算出。已扣除頭部轉動；算不出來時回傳 null */
+function handPose({ w }) {
+  const v = i => new THREE.Vector3(w[i].x, -w[i].y, -w[i].z), o = v(0);          // 換成 y 向上、z 朝向自己
+  const up = v(9).sub(o), side = v(5).sub(v(17));
+  if (up.length() < 0.02 || side.length() < 0.01) return null;
+  up.normalize(); side.addScaledVector(up, -side.dot(up));
+  if (side.length() < 0.005) return null;
+  side.normalize();
+  const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, up, side.clone().cross(up)));
+  return q.premultiply(camera.quaternion);
+}
+/** 以使用者的眼睛為中心旋轉場景，自己不會被移動；粒子離眼睛的遠近不變，所以不用重新排序 */
+function rotateScene(dq) {
+  const keep = cloud.sortedAt, a = cloud.u.uAnchor.value.elements;
+  const p = new THREE.Vector3(a[12], a[13], a[14]).sub(camera.position).applyQuaternion(dq).add(camera.position);
+  cloud.slid.add(p).sub(new THREE.Vector3(a[12], a[13], a[14]));
+  cloud.spin.premultiply(dq).normalize();
+  placeAnchor();
+  cloud.sortedAt = keep;
+}
+/** 把場景擺回水平所需的旋轉；角度為目前傾斜的程度（弧度） */
+function levelTurn() {
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(cloud.spin), to = new THREE.Vector3(0, 1, 0);
+  return { q: new THREE.Quaternion().setFromUnitVectors(up, to), angle: up.angleTo(to) };
+}
+
 /**
- * 場景展開後捏住 0.5 秒，手往前推 = 場景變遠，往回拉 = 變近，放開手指就固定。
+ * 場景展開後捏住 0.5 秒：轉動手腕 = 三個軸都能旋轉場景；前後推拉 = 調整距離。
+ * 每次捏住只做其中一種，由先動的方向決定（g.mode）。
+ * 手往前推 = 場景變遠，往回拉 = 變近，放開手指就固定。
  * 手離鏡頭越遠，畫面上的手掌越小，所以用手掌大小的變化判斷推拉，轉頭不會影響。
  */
 function updatePush(now) {
@@ -518,7 +549,7 @@ function updatePush(now) {
   const h = g ? hands.list.filter(h => near(h) < 0.4).sort((a, b) => near(a) - near(b))[0]
     : isMoving() ? null : hands.list.find(h => h.pinch && h.palm > 0.1 && h.score > 0.8);
   if (!g) { if (h) app.push = { start: now, seen: now, x: h.pinchAt.x, y: h.pinchAt.y, x0: h.pinchAt.x, y0: h.pinchAt.y, palm: h.palm, size: h.palm, openAt: 0, on: false }; return; }
-  if (!h || !(h.pinch || (g.on && h.fist))) {                   // 捏著時偶爾會被看成握拳，調整途中視為仍捏住
+  if (!h || !(h.pinch || (g.on && (h.fist || h.wide < 0.6)))) {  // 手轉到側面時指距不準，調整途中要明顯張開才算放開
     if (h && !g.openAt) g.openAt = now;
     if ((g.openAt && now - g.openAt > 150) || now - g.seen > (g.on ? 900 : 250)) endPush();
     return;
@@ -533,30 +564,58 @@ function updatePush(now) {
     if (f.length() < 0.3) f.set(0, 1, 0).applyQuaternion(camera.quaternion).setY(0);       // 低頭看地面時，以螢幕上方為前方
     f.normalize();
     // 沿著目前看的方向推拉；看著場景正面時，等同面板的「場景距離」，下次展開也沿用
-    Object.assign(g, { on: true, palm: g.size, dir: f, front: -f.x * Math.sin(cloud.yaw) - f.z * Math.cos(cloud.yaw) > 0.7, want: 0, done: 0 });
+    Object.assign(g, { on: true, palm: g.size, dir: f, hand0: handPose(h), turn: new THREE.Quaternion(), turned: new THREE.Quaternion(), front: -f.x * Math.sin(cloud.yaw) - f.z * Math.cos(cloud.yaw) > 0.7, want: 0, done: 0 });
     return;
   }
   const k = Math.log(g.palm / g.size), dead = 0.05;             // 小於 5% 的變化視為手抖
-  g.want = Math.sign(k) * Math.max(0, Math.abs(k) - dead) * CFG.pushGain;
+  const pose = handPose(h);
+  g.hand0 ||= pose;
+  if (pose && g.hand0) g.turn.slerp(pose.multiply(g.hand0.clone().invert()), 0.35);        // 從捏住到現在，手轉了多少（已平滑）
+  const angle = g.turn.angleTo(new THREE.Quaternion());
+  if (!g.mode) {
+    const push = Math.abs(k) / 0.09, turn = angle / 0.28;       // 推拉手臂時手腕也會稍微轉，所以旋轉要超過 16 度才算
+    if (Math.max(push, turn) > 1) g.mode = turn > 1 && turn > push * 0.7 ? 'turn' : 'push';
+    return;
+  }
+  if (g.mode === 'push') g.want = Math.sign(k) * Math.max(0, Math.abs(k) - dead) * CFG.pushGain;
+}
+/** 依靈敏度放大手的旋轉，並扣掉開頭 6 度的手抖範圍 */
+function wantedTurn(turn) {
+  const q = turn.w < 0 ? new THREE.Quaternion(-turn.x, -turn.y, -turn.z, -turn.w) : turn, half = Math.acos(clamp(q.w, -1, 1)), n = Math.sin(half);
+  if (n < 1e-4) return new THREE.Quaternion();
+  return new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(q.x / n, q.y / n, q.z / n), Math.min(Math.max(0, half * 2 - 0.1) * CFG.turnGain, 3));
 }
 function endPush() {
   const g = app.push; app.push = null;
   if (!g?.on) return;
   app.palmArmed = false; app.palmClear = app.palmStart = 0;     // 放開後手是張開的，不能誤判成收回
-  app.pushSaid = { until: performance.now() + 1500, text: '距離已固定' };
+  app.pushSaid = { until: performance.now() + 1500, text: '已固定' };
+  if (g.mode === 'turn') cloud.leveling = levelTurn().angle < CFG.levelSnap * Math.PI / 180;
+  if (g.mode !== 'push') return;
   cloud.sortedAt = null;
   $('sDist').value = settings.dist; $('sDist').nextElementSibling.value = settings.dist.toFixed(1);
   saveSettings();
 }
-/** 每幀平滑地把場景移到推拉的目標位置 */
+/** 每幀平滑地把場景移到推拉或旋轉的目標 */
 function animatePush() {
   const g = app.push;
+  if (cloud.leveling && !g) {                                   // 放開後慢慢擺回水平
+    const { q, angle } = levelTurn();
+    if (angle < 0.002) cloud.leveling = false; else rotateScene(new THREE.Quaternion().slerp(q, 0.12));
+  }
   if (!g?.on) return;
+  if (g.mode === 'turn') {
+    const next = g.turned.clone().slerp(wantedTurn(g.turn), 0.18);
+    cloud.leveling = false;
+    rotateScene(next.clone().multiply(g.turned.clone().invert()));
+    g.turned = next; g.total = next.angleTo(new THREE.Quaternion());
+    return;
+  }
   const step = (g.want - g.done) * 0.18, keep = cloud.sortedAt;
   if (Math.abs(step) < 0.0005) return;
   let moved = step;
   if (g.front) { const d = clamp(settings.dist + step, -1, 3); moved = d - settings.dist; settings.dist = d; }
-  else { const to = cloud.slid.clone().addScaledVector(g.dir, step); if (to.length() < 2) cloud.slid.copy(to); else moved = 0; }
+  else { const to = cloud.slid.clone().addScaledVector(g.dir, step); if (Math.hypot(cloud.stand.x + to.x - camera.position.x, cloud.stand.z + to.z - camera.position.z) < 3 || to.length() < cloud.slid.length()) cloud.slid.copy(to); else moved = 0; }
   g.limit = Math.abs(moved) < Math.abs(step) * 0.5;
   g.done += step; g.total = (g.total || 0) + moved;
   placeAnchor();
@@ -1870,14 +1929,15 @@ function placeStand([dx, dy]) {
   if (Math.hypot(f.x, f.z) < 0.3) f.set(0, 1, 0).applyQuaternion(camera.quaternion);   // 正在低頭看桌面時，改用螢幕上方當前方
   cloud.yaw = Math.atan2(-f.x, -f.z);
   const p = cloud.stand = camera.position.clone();
+  cloud.spin = new THREE.Quaternion(); cloud.leveling = false;  // 用手勢旋轉的角度，重新放置時歸零
   cloud.slid = new THREE.Vector3();                             // 側面或背面推拉造成的位移
   cloud.eye = p.y > 0.7 && p.y < 2.3 ? p.y : CFG.eyeHeight;     // 眼睛離地高度；估計值不合理時用預設值
   placeAnchor();
 }
 /** 照片的「拍攝點」放在使用者前方 dist 公尺；負值表示一開始就站在場景裡面，場景占滿視野 */
 function placeAnchor() {
-  const { stand: p, yaw, eye, slid } = cloud, d = settings.dist;
-  cloud.u.uAnchor.value.makeRotationY(yaw).setPosition(p.x - Math.sin(yaw) * d + slid.x, p.y - eye, p.z - Math.cos(yaw) * d + slid.z);
+  const { stand: p, yaw, eye, slid, spin } = cloud, d = settings.dist;
+  cloud.u.uAnchor.value.makeRotationFromQuaternion(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw).premultiply(spin)).setPosition(p.x - Math.sin(yaw) * d + slid.x, p.y - eye + slid.y, p.z - Math.cos(yaw) * d + slid.z);
   cloud.sortedAt = null;
 }
 
@@ -2314,7 +2374,8 @@ function drawEyeHud(now) {
   // 完成 4 秒後淡出，讓畫面只剩粒子場景
   const shaky = world.on && world.status !== 'NORMAL';
   const g = app.push?.on ? app.push : null, m = g?.total || 0;
-  const alert = g ? (g.limit ? (g.want > g.done ? '已經最遠了' : '已經最近了') : Math.abs(m) < 0.03 ? '往前推＝變遠，往回拉＝變近' : `${m > 0 ? '推遠' : '拉近'} ${Math.abs(m).toFixed(1)} 公尺`)
+  const alert = g ? (!g.mode ? '轉動手腕＝旋轉，前後推拉＝調遠近'
+    : g.mode === 'turn' ? `轉了 ${Math.round(m * 57.3)} 度` + (levelTurn().angle < CFG.levelSnap * Math.PI / 180 ? '，水平' : '，傾斜') : g.limit ? (g.want > g.done ? '已經最遠了' : '已經最近了') : Math.abs(m) < 0.03 ? '往前推＝變遠，往回拉＝變近' : `${m > 0 ? '推遠' : '拉近'} ${Math.abs(m).toFixed(1)} 公尺`)
     : now < app.pushSaid?.until ? app.pushSaid.text
     : calib.from ? (shaky ? '定位不穩，請看向有花紋的地方' : `目前量到 ${calibDist().toFixed(2)} 公尺`)
     : now < calib.until ? calib.msg
@@ -2325,11 +2386,11 @@ function drawEyeHud(now) {
     : walkedOut() ? '已走到場景背後，請往回走'
     : fill.busy || now < fill.until ? fill.note : '';
   hud.globalAlpha = app.state === 'DONE' && !alert ? 1 - smooth((now - app.since - 4000) / 800) : 1;
-  if (g) pill('調整距離中，放開手指就固定', W / 2, H * 0.13, u * 4.6, W * .8);
+  if (g) pill(g.mode === 'turn' ? '旋轉中，放開手指就固定' : g.mode ? '調整距離中，放開手指就固定' : '已捏住場景', W / 2, H * 0.13, u * 4.6, W * .8);
   else if (calib.from) pill('校正中：直走 1 公尺，停下再比 V', W / 2, H * 0.13, u * 4.6, W * .8);
   else if (!alert || app.state !== 'DONE') pill(statusText(), W / 2, H * 0.13, u * 4.6, W * .8);
   const sub = alert || (cloud?.held?.lost ? '看不到手，請把手放回畫面' : '') || app.note || (app.useAI && ['SEARCH', 'FRAMING', 'COMPUTING'].includes(app.state) ? ai.progress : '')
-    || (app.state === 'DONE' ? (world.on ? '捏住推拉調距離，握拳移動，張掌收回' : card.world ? '看著圖卡就能走動；看不到時，右手捏住前進' : '無法空間定位：右手捏住或原地踏步前進') : '');
+    || (app.state === 'DONE' ? (world.on ? '捏住可旋轉或推拉，握拳移動，張掌收回' : card.world ? '看著圖卡就能走動；看不到時，右手捏住前進' : '無法空間定位：右手捏住或原地踏步前進') : '');
   if (sub) pill(sub, W / 2, H * 0.87, u * 3.6, W * .8);
   hud.globalAlpha = 1;
   if (DEBUG) text(`${fps.toFixed(0)} fps｜${world.on ? world.status + ' ' + world.pos.toArray().map(v => v.toFixed(2)).join(',') : '備援'}${settings.card ? (performance.now() - card.seen < 1000 ? `｜圖卡 ${card.dist.toFixed(2)}m` : card.world ? '｜圖卡 看不到' : '') : ''}${cloud ? `｜已走 ${walked().toFixed(2)}m` : ''}｜${ai.way ? AI_WAYS[ai.way].name : '-'}`, W / 2, H * 0.95, u * 2.8, '#9fb3bd');
@@ -2449,7 +2510,7 @@ function finishCalib() {
   if (world.status !== 'NORMAL') return stopCalib('定位不穩，校正取消。請看向有花紋的地方再試');
   if (d < 0.1) return stopCalib('幾乎沒有偵測到移動，校正取消');
   setGain(stab.gain / d);
-  if (cloud) { cloud.stand.copy(stab.out); placeAnchor(); }       // 校正後把場景放回眼前
+  if (cloud) { cloud.stand.copy(stab.out); cloud.slid.set(0, 0, 0); cloud.spin.identity(); placeAnchor(); }       // 校正後把場景放回眼前
   stopCalib(`校正完成（引擎量到 ${d.toFixed(2)} 公尺，已修正為 1 公尺）`);
 }
 $('btnCalib').onclick = toggleCalib;
