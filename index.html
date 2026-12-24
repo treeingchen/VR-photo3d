@@ -188,6 +188,10 @@ const SCENES = [
   { name: '後室：泳池空間', file: 'poolrooms', pano: true },
   { name: '後室：管線隧道', file: 'pipes', pano: true },
   { name: '後室：地下停車場', file: 'garage', pano: true },
+  { name: '夢核：草原上的門', file: 'dreamdoors', pano: true },
+  { name: '夢核：雲端棋盤', file: 'dreamsky', pano: true },
+  { name: '夢核：彩色遊樂室', file: 'dreamplay', pano: true },
+  { name: '夢核：月夜鏡湖', file: 'dreamlake', pano: true },
 ];
 const DEBUG = new URLSearchParams(location.search).has('debug'); // 網址加 ?debug 顯示 FPS
 
@@ -2485,7 +2489,12 @@ $('goAI').onclick = () => boot(true);
 $('goMock').onclick = () => boot(false);
 $('btnReset').onclick = resetScan;
 $('btnFull').onclick = enterFullscreen;
-SCENES.forEach((d, i) => $('selScene').add(new Option(d.name, i)));
+const sceneGroups = {};                                         // 選單依「組別：名稱」分組
+SCENES.forEach((d, i) => {
+  const [group, name] = d.name.includes('：') ? d.name.split('：') : ['風景', d.name];
+  if (!sceneGroups[group]) { const g = sceneGroups[group] = document.createElement('optgroup'); g.label = group; $('selScene').append(g); }
+  sceneGroups[group].append(new Option(name, i));
+});
 $('selScene').onchange = e => { const i = e.target.value; e.target.value = ''; if (i !== '') { $('bar').hidden = true; openPreset(+i); } };
 $('btnAlbum').onclick = () => $('fileAlbum').click();
 $('fileAlbum').onchange = async e => {
