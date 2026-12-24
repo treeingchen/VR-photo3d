@@ -184,6 +184,10 @@ const SCENES = [
   { name: '海底珊瑚', file: 'reef', pano: true },
   { name: '霓虹街道', file: 'neon', pano: true },
   { name: '星際荒原', file: 'space', pano: true },
+  { name: '後室：黃色房間', file: 'backrooms', pano: true },
+  { name: '後室：泳池空間', file: 'poolrooms', pano: true },
+  { name: '後室：管線隧道', file: 'pipes', pano: true },
+  { name: '後室：地下停車場', file: 'garage', pano: true },
 ];
 const DEBUG = new URLSearchParams(location.search).has('debug'); // 網址加 ?debug 顯示 FPS
 
@@ -733,11 +737,11 @@ async function openPreset(i) {
   if (app.state === 'SEARCH') app.note = '載入場景：' + SCENES[i].name;
   try {
     const given = await loadPreset(i);
-    if (job === app.jobId) showPicture(given);
+    if (job === app.jobId) { showPicture(given); store.set('vrg3d-scene', String(i)); }   // 下次開啟網頁時接著輪
   } catch (e) { console.warn('場景載入失敗', e); app.note = '場景載入失敗，請檢查網路後再試'; }
   presets.busy = false;
 }
-const nextPreset = () => openPreset((presets.at + 1) % SCENES.length);
+const nextPreset = () => openPreset(((presets.at < 0 ? parseInt(store.get('vrg3d-scene') ?? -1) || 0 : presets.at) + 1) % SCENES.length);
 /** 沒有場景時，張開手掌靜止 1.5 秒：叫出下一個內建場景。收回場景後手要先放下 */
 function updatePalmPreset(now) {
   const open = hands.list.filter(h => h.palmOpen && h.upright);
