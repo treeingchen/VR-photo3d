@@ -77,6 +77,7 @@
   <button id="btnStep"></button>
   <button id="btnLite"></button>
   <button id="btnFill"></button>
+  <button id="btnAround"></button>
     <button id="btnCard">圖卡定位：開</button>
   <button id="btnMode"></button>
   <button id="btnGyro"></button>
@@ -99,7 +100,7 @@
     <li><b>校正走動：</b>沒有圖卡、場景會跟著你走時使用。單手<b>比 V</b> 停 1 秒，直走 1 公尺停下，再比一次 V。</li>
     <li><b>收回：</b>舉起張開的手掌靜止 1.5 秒，或輕觸螢幕四個角落。</li>
   </ol>
-  <p style="color:#ffc857">粒子會遮住部分視線。請慢慢走、避開樓梯與家具，最好有人在旁邊看著。</p>
+  <p style="color:#ffc857">場景會環繞四周，<b>看不到真實的牆壁與家具</b>。請先清空周圍、慢慢走、避開樓梯與家具，最好有人在旁邊看著。</p>
   <div class="row">
     <button class="primary" id="goAI">啟動（AI 景深）</button>
     <button id="goMock">啟動（Mock：用亮度當深度）</button>
@@ -133,12 +134,12 @@ const CFG = {
   aiPages: +new URLSearchParams(location.search).get('pages') || 4096,   // AI 記憶體上限（每頁 64 KB，4096 = 256 MB；實測 128 MB 已足夠）
   aiTimeout: 300000,      // AI 超過此時間（毫秒）就自動改用亮度深度
   captureMax: 1024,       // 擷取圖片的最長邊
-  // 畫質：particles 粒子數；dpr 3D 畫面解析度上限；extra 補背景與側面厚度的粒子上限；step 補側面的取樣間隔
+  // 畫質：particles 照片粒子數；around 照片向四周延伸的粒子數；pano 360 度場景的粒子數；dpr 3D 畫面解析度上限；extra 補背景與側面厚度的粒子上限；step 補側面的取樣間隔
   quality: {
-    low: { name: '流暢', particles: 110 * 110, dpr: 1.2, extra: 7000, step: 3 },
-    mid: { name: '標準', particles: 160 * 160, dpr: 1.6, extra: 14000, step: 2 },
-    high: { name: '高', particles: 230 * 230, dpr: 2, extra: 24000, step: 2 },
-    ultra: { name: '超高', particles: 330 * 330, dpr: 2.6, extra: 44000, step: 2 },
+    low: { name: '流暢', particles: 110 * 110, around: 35000, pano: 80000, dpr: 1.2, extra: 7000, step: 3 },
+    mid: { name: '標準', particles: 160 * 160, around: 70000, pano: 140000, dpr: 1.6, extra: 14000, step: 2 },
+    high: { name: '高', particles: 230 * 230, around: 110000, pano: 230000, dpr: 2, extra: 24000, step: 2 },
+    ultra: { name: '超高', particles: 330 * 330, around: 170000, pano: 340000, dpr: 2.6, extra: 44000, step: 2 },
   },
   grains: 420,            // 捏住時聚成一團的顆粒數
   grabMs: 700,            // 右手捏合多久觸發抓取
@@ -169,14 +170,15 @@ const CFG = {
   palmMove: 0.05,         // 手掌靜止容許的位移（佔畫面比例）
   pinchOff: 0.46,         // 放開門檻：畫面上的指距 ÷ 手掌長（捏合門檻在面板的「捏合靈敏度」調整）
 };
-/* 內建場景：file 是 scenes/ 裡的檔名。同名 .jpg 是畫面、.png 是距離。
- * 只放 .jpg 也可以（加上 photo: true），會當成一般照片交給 AI 估算景深。 */
+/* 內建場景：file 是 scenes/ 裡的檔名。
+ * pano：360 度全景。同名 .jpg 是畫面、.png 是距離，上半是看得到的表面，下半是被擋住的第二層。
+ * photo：只要一張 .jpg，當成一般照片交給 AI 估算景深。 */
 const SCENES = [
-  { name: '極光湖畔', file: 'aurora' },
-  { name: '晨霧森林', file: 'forest' },
-  { name: '海底珊瑚', file: 'reef' },
-  { name: '霓虹街道', file: 'neon' },
-  { name: '星際荒原', file: 'space' },
+  { name: '極光湖畔', file: 'aurora', pano: true },
+  { name: '晨霧森林', file: 'forest', pano: true },
+  { name: '海底珊瑚', file: 'reef', pano: true },
+  { name: '霓虹街道', file: 'neon', pano: true },
+  { name: '星際荒原', file: 'space', pano: true },
 ];
 const DEBUG = new URLSearchParams(location.search).has('debug'); // 網址加 ?debug 顯示 FPS
 
@@ -186,7 +188,7 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, around: true, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -236,7 +238,7 @@ const statusText = () => ({
     : app.grabStart ? '抓取中，請捏住' : app.palmStart ? '張掌停住，叫出內建場景' : '捏合抓照片，或張掌叫出場景',
   FRAMING: '框選中：保持不動或雙手捏合',
   COUNTDOWN: '即將擷取，請保持頭部不動',
-  COMPUTING: cloud?.held ? '捏住不放，轉頭選擇位置' : cloud?.exact ? '展開場景中' : app.useAI ? 'AI 計算景深中，完成後在此展開' : '計算景深中',
+  COMPUTING: cloud?.held ? '捏住不放，轉頭選擇位置' : cloud?.pano ? '展開場景中' : app.useAI ? 'AI 計算景深中，完成後在此展開' : '計算景深中',
   HELD: cloud?.held?.fist ? '移動或轉頭選位置，張開手釋放' : '準備好了，放開手指釋放場景',
   EXPAND: '展開中',
   DONE: world.on ? '場景已固定在現實空間（' + app.resultMode + '）' : '3D 場景完成（' + app.resultMode + '）',
@@ -580,14 +582,17 @@ async function loadPicture(url, max) {
 async function loadPreset(i) {
   const def = SCENES[i];
   if (presets.cache.has(i)) return presets.cache.get(i);
-  const [photo, d] = await Promise.all([loadPicture(`scenes/${def.file}.jpg`, CFG.captureMax), def.photo ? null : loadPicture(`scenes/${def.file}.png`, 4096)]);
-  const got = { name: def.name, photo };
-  if (d) {                                                      // 距離存在紅（高位）與綠（低位）兩個色版
-    const p = d.getContext('2d').getImageData(0, 0, d.width, d.height).data, data = new Float32Array(d.width * d.height);
-    for (let k = 0; k < data.length; k++) data[k] = (p[k * 4] * 256 + p[k * 4 + 1]) / 65535;
-    got.depth = { data, width: d.width, height: d.height, exact: true };
+  const [pic, d] = await Promise.all([loadPicture(`scenes/${def.file}.jpg`, def.pano ? 4096 : CFG.captureMax), def.pano ? loadPicture(`scenes/${def.file}.png`, 4096) : null]);
+  const got = { name: def.name, photo: pic };
+  if (d) {                                                      // 距離存在紅（高位）與綠（低位）兩個色版；0 表示沒有東西
+    const w = d.width, h = d.height / 2, read = c => c.getContext('2d').getImageData(0, 0, w, h * 2).data, p = read(d);
+    const dist = new Float32Array(w * h * 2), near = 1.6, far = 1 / 8.45;
+    for (let k = 0; k < dist.length; k++) { const v = (p[k * 4] * 256 + p[k * 4 + 1]) / 65535; dist[k] = v ? 1 / (far + v * (near - far)) : 0; }
+    got.pano = { w, h, dist, rgb: read(pic) };
+    const front = got.photo = document.createElement('canvas'); front.width = w; front.height = h;      // 起飛動畫用的長條全景
+    front.getContext('2d', { willReadFrequently: true }).drawImage(pic, 0, 0);
   }
-  presets.cache.set(i, got);
+  presets.cache.clear(); presets.cache.set(i, got);             // 只留最近一個，節省記憶體
   return got;
 }
 /** 沒有場景、且定位已就緒時才能展開 */
@@ -634,12 +639,11 @@ async function captureAndProject(box, pullAt, given) {
   const photo = given?.photo || capture(box);
   app.box = null;
   app.palmArmed = false; app.palmClear = app.palmStart = 0;
-  createCloud(photo, box, pullAt); cloud.exact = !!given?.depth;      // 粒子先貼在原照片位置，等待深度時微微鬆開
+  createCloud(photo, box, pullAt); cloud.pano = given?.pano;      // 粒子先貼在原照片位置，等待深度時微微鬆開
   setState('COMPUTING');
   const started = performance.now();
   let depth = null, reason = '';
-  if (given?.depth) depth = given.depth;                        // 內建場景已有精確距離，不需要 AI
-  else if (app.useAI) {
+  if (!given?.pano && app.useAI) {
     let timer;
     try {
       depth = await Promise.race([
@@ -657,9 +661,9 @@ async function captureAndProject(box, pullAt, given) {
   await new Promise(r => setTimeout(r, Math.max(0, 500 - (performance.now() - started))));
   if (id !== app.jobId) return;         // 期間已重置，丟棄結果
   skipAI = null;
-  app.resultMode = given?.depth ? given.name : depth ? 'AI 景深' : 'Mock 亮度';
+  app.resultMode = given?.pano ? given.name : depth ? 'AI 景深' : 'Mock 亮度';
   
-  cloud.depth = depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth);
+  cloud.depth = cloud.pano ? true : depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth);
   if (cloud.held) return setState('HELD', reason);              // 還捏著：等放開手指再展開
   buildScene();
   setState('EXPAND', reason);
@@ -675,9 +679,7 @@ function luminance(photo) {
 }
 
 /** 把深度縮放到粒子格點，模糊後正規化成 0~1（1 = 近） */
-function depthGrid({ data, width, height, exact }, w, h, isMock) {
-  // 內建場景：直接取對應點，不混合前後景，輪廓才會乾淨
-  if (exact) return Float32Array.from({ length: w * h }, (_, i) => data[Math.floor(((i / w | 0) + 0.5) * height / h) * width + Math.floor((i % w + 0.5) * width / w)]);
+function depthGrid({ data, width, height }, w, h, isMock) {
   // 區域平均縮小
   let d = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -1578,6 +1580,7 @@ function updateWalk(dt, now) {
 }
 /** 該方向最多能走多遠：不超過眼前物體前方 standOff 公尺；場景範圍外只能走 1 公尺 */
 function walkLimit(x, z) {
+  if (!cloud.columns) return 2;                                 // 360 度場景：離中心 2 公尺內
   const { nx, columns, tx } = cloud, c = Math.round((x / -z / tx / 2 + 0.5) * (nx - 1)), r = Math.round(nx * 0.05);
   if (z >= 0 || !(c >= 0 && c < nx)) return 1;
   let near = Infinity;
@@ -1795,7 +1798,7 @@ function followHand(now) {
   u.uCapture.value.copy(camera.matrixWorld);
   u.uSrc.value.set(src0.x + (x - src0.x) * k, src0.y + (y - src0.y) * k, src0.z, src0.w);
   u.uBall.value = k;
-  u.uGrain.value = CFG.grains / (cloud.nx * cloud.ny);
+  u.uGrain.value = CFG.grains / (cloud.total || cloud.nx * cloud.ny);
   u.uPull.value.copy(cloud.pull0).multiplyScalar(1 - k);
 }
 /** 決定場景的位置與方向。dir：相機座標中的方向（0,0 為畫面正中央） */
@@ -1824,7 +1827,109 @@ function placeAnchor() {
  *  3. 物體輪廓往後長出側面，補上厚度
  *  4. 物體後方補上背景粒子，走到旁邊時不會看到破洞
  */
+/** 依仰角決定間距，平均分布在整個球面上；水平附近最常看，排得較密。每個方向呼叫一次 each(方位, 仰角, 間距) */
+function sphere(budget, each) {
+  const loose = p => 1 + smooth((Math.abs(p) - 0.6) / 0.5);                     // 仰角超過約 35 度後逐漸放寬到 2 倍
+  let sum = 0; for (let p = -1.55; p < 1.55; p += 0.02) sum += 2 * Math.PI * Math.cos(p) / loose(p) ** 2 * 0.02;
+  const base = Math.sqrt(sum / budget);
+  for (let p = -1.55; p < 1.55; p += base * loose(p)) {
+    const g = base * loose(p), n = Math.max(6, Math.round(2 * Math.PI * Math.cos(p) / g)), off = Math.random();
+    for (let k = 0; k < n; k++) each(((k + off) / n * 2 - 1) * Math.PI, p, g);
+  }
+}
+/** 遠景補底：窄的遮擋物（樹、柱子）後面若連第二層也很近，就用左右兩側的遠景接起來，走動時才不會破洞 */
+function panoBackdrop({ w, h, dist, rgb }) {
+  const F = 4, W = w / F | 0, H = h / F | 0, d = new Float32Array(W * H), c = new Uint8Array(W * H * 3), run = W * 0.1 | 0, win = W * 0.07 | 0;
+  for (let y = 0; y < H; y++) {
+    const at = x => { const i = y * F * w + ((x + W) % W) * F; return dist[i + h * w] > dist[i] ? i + h * w : i; };   // 較遠的那一層
+    const deep = Float32Array.from({ length: W }, (_, x) => dist[at(x)]);
+    const isFar = Uint8Array.from(deep, (v, x) => { let m = 0; for (let k = -win; k <= win; k++) m = Math.max(m, deep[(x + k + W) % W]); return v > m * 0.72 ? 1 : 0; });
+    for (let x = 0; x < W; x++) {
+      if (isFar[x]) continue;
+      let a = 1, b = 1; while (a < run && !isFar[(x - a + W) % W]) a++; while (b < run && !isFar[(x + b) % W]) b++;
+      if (a + b > run) continue;                                // 太寬的是牆或山，不用補
+      const i = at(x - a), j = at(x + b), k = a / (a + b), o = y * W + x;
+      d[o] = 1 / ((1 - k) / dist[i] + k / dist[j]);
+      for (let q = 0; q < 3; q++) c[o * 3 + q] = rgb[i * 4 + q] * (1 - k) + rgb[j * 4 + q] * k;
+    }
+  }
+  return { W, H, d, c };
+}
+/** 360 度場景：每個方向一顆粒子，加上被擋住的第二層，走動時物體後面也有東西 */
+function buildPano() {
+  const { w, h, dist, rgb } = cloud.pano, S = settings.size, budget = quality().pano * (view.thin ? 0.5 : 1), eye = cloud.eye;
+  const P = [], C = [], G = [], U = [], E = [];
+  const add = (t, p, g, layer) => {
+    const x = Math.min(w - 1, (t / Math.PI + 1) / 2 * w | 0), y = Math.min(h - 1, (0.5 - p / Math.PI) * h | 0), i = (layer * h + y) * w + x, r = dist[i];
+    if (!r) return;
+    if (layer && r < dist[y * w + x] * 1.06) return;
+    // 傾斜表面的粒子間距較大，放大粒子避免看到縫隙
+    const o = Math.max(1, Math.round(g / Math.PI * h)); let dz = 0;
+    for (const q of [dist[i - x + (x + o) % w], y + o < h ? dist[i + o * w] : r]) { const d = Math.abs(q - r); if (q && d < r * 0.2) dz = Math.max(dz, d); }
+    const c = Math.cos(p), R = r * S, gap = g * R * clamp(Math.sqrt(1 + (dz / (g * r)) ** 2) * 0.9, 1, 2.6);
+    P.push(Math.sin(t) * c * R, Math.max(0, eye + Math.sin(p) * R), -Math.cos(t) * c * R);
+    C.push(rgb[i * 4], rgb[i * 4 + 1], rgb[i * 4 + 2]); G.push(gap); U.push(t / Math.PI / 2 + 0.5, p / Math.PI + 0.5, 0); E.push(layer);
+  };
+  sphere(budget * 0.8, (t, p, g) => add(t, p, g, 0));
+  sphere(budget * 0.35, (t, p, g) => add(t, p, g, 1));
+  const bd = cloud.pano.bd ||= panoBackdrop(cloud.pano);
+  sphere(budget * 0.3, (t, p, g) => {
+    const i = Math.min(bd.H - 1, (0.5 - p / Math.PI) * bd.H | 0) * bd.W + Math.min(bd.W - 1, (t / Math.PI + 1) / 2 * bd.W | 0), R = bd.d[i] * S, c = Math.cos(p);
+    if (!R) return;
+    P.push(Math.sin(t) * c * R, Math.max(0, eye + Math.sin(p) * R), -Math.cos(t) * c * R);
+    C.push(bd.c[i * 3], bd.c[i * 3 + 1], bd.c[i * 3 + 2]); G.push(g * R * 1.15); U.push(t / Math.PI / 2 + 0.5, p / Math.PI + 0.5, 0); E.push(1);
+  });
+  const n = G.length, r4 = Float32Array.from({ length: n * 4 }, Math.random);
+  Object.assign(cloud, { back: null, columns: null, base: null });
+  cloud.u.uSides.value = 1.3333;                                // 四面八方都有內容，邊緣不散開
+  applyGeometry({ pos: new Float32Array(U), color: new Uint8Array(C), r4, w: new Float32Array(P), gap: new Float32Array(G), ex: new Float32Array(E) }, n, CFG.photoTan);
+}
+/** 把整理好的粒子資料交給 GPU */
+function applyGeometry({ pos, color, r4, w, gap, ex }, total, tx) {
+  const geo = new THREE.BufferGeometry();
+  for (const [name, arr, size, norm] of [['position', pos, 3], ['color', color, 3, true], ['aRnd', r4, 4], ['aWorld', w, 3], ['aGap', gap, 1], ['aExtra', ex, 1]])
+    geo.setAttribute(name, new THREE.BufferAttribute(arr, size, norm));
+  geo.setIndex(new THREE.BufferAttribute(new Uint32Array(total), 1).setUsage(THREE.DynamicDrawUsage));
+  cloud.points.geometry.dispose();
+  cloud.points.geometry = geo;
+  Object.assign(cloud, { total, tx, sortedAt: null });
+  sortCloud(true);
+}
+/**
+ * 照片只拍到前方，其他方向用照片本身延伸：左右、上下像鏡子一樣往外翻，離照片越遠越模糊，
+ * 接縫處顏色與距離都連續。這是氛圍，不是真實內容。
+ */
+function surroundPhoto(zs, tx, ty, eye) {
+  const { nx, ny, col } = cloud, n = nx * ny, levels = [];
+  for (const r of [0, Math.round(nx * 0.03), Math.round(nx * 0.1)]) {
+    const ch = [0, 1, 2].map(k => { const a = new Float32Array(n); for (let i = 0; i < n; i++) a[i] = col[i * 3 + k]; return a; });
+    ch.push(Float32Array.from(zs, z => 1 / z));
+    levels.push(r ? ch.map(a => boxBlur(boxBlur(a, nx, ny, r), nx, ny, r)) : ch);
+  }
+  const H = Math.atan(tx), V = Math.atan(ty), rest = 2 * Math.PI - 2 * H, M = Math.max(1, Math.round((rest / (2 * H) - 1) / 2) * 2 + 1), tile = rest / M;
+  const pts = [], out = [];
+  sphere(quality().around * 1.15 * (view.thin ? 0.5 : 1), (t, p, g) => {
+    const a = Math.abs(t), side = a > H, k = Math.tan(p) / Math.cos(Math.min(a, H));
+    if (!side && Math.abs(k) <= ty) return;                     // 照片本身的範圍
+    // 水平：一格一格左右翻面，剛好繞一圈接回來
+    let u = Math.tan(t) / tx;
+    if (side) { const s = (t > 0 ? t : t + 2 * Math.PI) - H, j = Math.floor(s / tile), f = s / tile - j; u = Math.tan((j % 2 ? f * 2 - 1 : 1 - f * 2) * H) / tx; }
+    // 垂直：超出上下緣後翻回來
+    let v = Math.atan(k); const over = Math.max(0, Math.abs(v) - V); if (over) v = Math.sign(v) * Math.max(0, V - over * 0.6);
+    v = Math.tan(v) / ty;
+    const x = clamp((u + 1) / 2 * nx | 0, 0, nx - 1), y = clamp((1 - v) / 2 * ny | 0, 0, ny - 1), i = y * nx + x;
+    const b = smooth(Math.hypot(Math.max(0, a - H), over) / 0.9) * 2, l = Math.min(1, b | 0), f = b - l, get = c => levels[l][c][i] * (1 - f) + levels[l + 1][c][i] * f;
+    let R = 1 / get(3) / Math.cos(Math.min(a, H)), top = R * 1.4; R = Math.min(R / Math.cos(p), top);
+    if (p < 0) R = Math.min(R, eye / Math.sin(-p));             // 貼齊地板
+    const c = Math.cos(p), dim = 1 - 0.25 * Math.min(1, b / 2);
+    pts.push(Math.sin(t) * c * R, Math.sin(p) * R, -Math.cos(t) * c * R, g * R * 1.15);
+    out.push(get(0) * dim, get(1) * dim, get(2) * dim);
+  });
+  return { pts: new Float32Array(pts), col: new Uint8Array(out), eye: 0, rim: true };
+}
+
 function buildScene() {
+  if (cloud.pano) return buildPano();
   const sides = cloud.sides;
   const { nx, ny, col, rnd, depth, aspect, eye } = cloud, n = nx * ny;
   const tx = CFG.photoTan * Math.min(1, aspect), ty = tx / aspect;
@@ -1833,7 +1938,7 @@ function buildScene() {
   // 自動決定大小：遠景照片拉近、近物照片推遠，讓主要表面都落在幾步路內
   const mid = [];
   for (let y = Math.floor(ny * 0.4); y < ny * 0.6; y++) for (let x = Math.floor(nx * 0.3); x < nx * 0.7; x++) mid.push(depth[y * nx + x]);
-  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * (cloud.exact ? 1 : clamp(CFG.roomDepth * (m / near + (1 - m) / far), 0.4, 1.8));
+  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * clamp(CFG.roomDepth * (m / near + (1 - m) / far), 0.4, 1.8);
   for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
     let z = S / (depth[i] / near + (1 - depth[i]) / far);
     const k = ky(y); if (k < 0) z = Math.min(z, eye / -k);      // 貼齊地板
@@ -1892,8 +1997,9 @@ function buildScene() {
     extra.length = 0; extra.push(...out);
   }
 
-  const more = sides ? sides.parts.reduce((k, p) => k + p.col.length / 3, 0) : 0;
-  const total = n + extra.length + more, geo = new THREE.BufferGeometry();
+  const around = settings.around ? surroundPhoto(zs, tx, ty, eye) : null, side = sides ? sides.parts.reduce((k, p) => k + p.col.length / 3, 0) : 0;
+  const more = side + (around ? around.col.length / 3 : 0);
+  const total = n + extra.length + more;
   const pos = new Float32Array(total * 3), color = new Uint8Array(total * 3), r4 = new Float32Array(total * 4),
         w = new Float32Array(total * 3), gap = new Float32Array(total), ex = new Float32Array(total);
   r4.set(rnd); color.set(col);
@@ -1921,22 +2027,22 @@ function buildScene() {
     for (const { pts, col: c } of sides.parts) for (let i = 0; i < c.length / 3; i++, j++) {
       for (let a = 0; a < 3; a++) { color[j * 3 + a] = c[i * 3 + a]; pos[j * 3 + a] = 0.2 + 0.6 * Math.random(); }
       w[j * 3] = pts[i * 4] * k; w[j * 3 + 1] = Math.max(0, eye + (pts[i * 4 + 1] - sides.eye) * k); w[j * 3 + 2] = pts[i * 4 + 2] * k;
-      gap[j] = pts[i * 4 + 3] * k; ex[j] = j >= total - cloud.fresh ? 2 : 1;
+      gap[j] = pts[i * 4 + 3] * k; ex[j] = j >= n + extra.length + side - cloud.fresh ? 2 : 1;
       for (let a = 0; a < 4; a++) r4[j * 4 + a] = Math.random();
     }
+  }
+  if (around) for (let i = 0, j = n + extra.length + side; i < around.col.length / 3; i++, j++) {
+    for (let a = 0; a < 3; a++) { color[j * 3 + a] = around.col[i * 3 + a]; pos[j * 3 + a] = 0.2 + 0.6 * Math.random(); r4[j * 4 + a] = Math.random(); }
+    w[j * 3] = around.pts[i * 4]; w[j * 3 + 1] = Math.max(0, eye + around.pts[i * 4 + 1]); w[j * 3 + 2] = around.pts[i * 4 + 2];
+    gap[j] = around.pts[i * 4 + 3]; ex[j] = 1; r4[j * 4 + 3] = Math.random();
   }
   if (sides) for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {   // 後方已補滿，隱藏前後景交界處懸空的雜點
     let lo = zs[i], hi = lo;
     for (const [dx, dy] of N) { const X = x + dx, Y = y + dy; if (X >= 0 && Y >= 0 && X < nx && Y < ny) { const z = zs[Y * nx + X]; if (z < lo) lo = z; if (z > hi) hi = z; } }
     if (zs[i] > lo * 1.08 && zs[i] < hi / 1.08) gap[i] = 0;
   }
-  cloud.u.uSides.value = sides ? 1 : 0;
-  for (const [name, arr, size, norm] of [['position', pos, 3], ['color', color, 3, true], ['aRnd', r4, 4], ['aWorld', w, 3], ['aGap', gap, 1], ['aExtra', ex, 1]])
-    geo.setAttribute(name, new THREE.BufferAttribute(arr, size, norm));
-  geo.setIndex(new THREE.BufferAttribute(new Uint32Array(total), 1).setUsage(THREE.DynamicDrawUsage));
-  cloud.points.geometry.dispose();
-  cloud.points.geometry = geo;
-  Object.assign(cloud, { total, tx, sortedAt: null });
+  cloud.u.uSides.value = around ? 1.3333 : sides ? 1 : 0;       // 1.3333：邊緣完全不散開
+  applyGeometry({ pos, color, r4, w, gap, ex }, total, tx);
   // 每一直行在眼睛高度的距離，用來判斷是否走到場景背後
   cloud.back = Float32Array.from({ length: nx }, (_, x) => {
     const v = [];
@@ -1949,7 +2055,6 @@ function buildScene() {
     for (let y = Math.floor(ny * 0.3); y < ny * 0.7; y++) v.push(zs[y * nx + x]);
     return v.sort((a, b) => a - b)[Math.floor(v.length * 0.4)];
   });
-  sortCloud(true);
 }
 
 /** 由遠到近重排繪製順序；人在場景裡走動時，前後遮擋關係才正確 */
@@ -2188,7 +2293,8 @@ function frame(t) {
   fps += (1000 / Math.max(1, t - lastFrame) - fps) * 0.05; lastFrame = t;
   if (app.state === 'WAIT' && video.videoWidth) setState('SEARCH', app.note);
   if (app.state !== 'DONE' || fps > 26 || fill.busy) view.slowAt = t;
-  else if ((view.slow || 0) < 2 && t - view.slowAt > 3000) { view.slow = (view.slow || 0) + 1; view.slowAt = t; resize(); }   // 持續低於 26 fps：3D 解析度降一級，最多兩級
+  else if ((view.slow || 0) < 2 && t - view.slowAt > 3000) { view.slow = (view.slow || 0) + 1; view.slowAt = t; resize(); }
+  else if (!view.thin && cloud && t - view.slowAt > 3000) { view.thin = true; view.slowAt = t; buildScene(); }   // 還是太慢：四周的粒子減半   // 持續低於 26 fps：3D 解析度降一級，最多兩級
   updatePose(t);                        // 先更新位置，擷取時才會用到最新姿態
   detectHands(t);
   scanCard(t);
@@ -2290,12 +2396,15 @@ function toggleCalib() {
 
 const saveSettings = () => { try { localStorage.setItem('vrg3d-v3', JSON.stringify(settings)); } catch {} };
 function setQuality(q) {                                      // 解析度立即生效，粒子數從下一次抓取開始
-  settings.quality = q; view.slow = 0;
+  settings.quality = q; view.slow = 0; view.thin = false;
   $('btnLite').textContent = '畫質：' + quality().name;
   resize(); saveSettings();
 }
 setQuality(settings.quality);
 $('btnLite').onclick = () => { const k = Object.keys(CFG.quality); setQuality(k[(k.indexOf(settings.quality) + 1) % k.length]); };
+function showAround() { $('btnAround').textContent = '照片環繞：' + (settings.around ? '開' : '關'); }
+showAround();
+$('btnAround').onclick = () => { settings.around = !settings.around; showAround(); saveSettings(); if (cloud?.base) buildScene(); };
 function showCard() { $('btnCard').textContent = '圖卡定位：' + (settings.card ? '開' : '關'); }
 showCard();
 $('btnCard').onclick = () => { settings.card = !settings.card; resetCard(); showCard(); saveSettings(); };
