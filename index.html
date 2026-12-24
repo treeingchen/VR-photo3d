@@ -40,6 +40,7 @@
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; }
   #bar button { padding: 4px 10px; min-height: 36px; font-size: 14px; }
   #sliders { flex-basis: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 2px 20px; }
+  #bar select { padding: 4px 8px; min-height: 36px; font-size: 16px; border-radius: 10px; border: 1px solid #3a5a68; background: #1d2f3a; color: #fff; }
   #bar label { font-size: 13px; display: flex; align-items: center; gap: 8px; min-height: 32px; white-space: nowrap; }
   #bar input { flex: 1; min-width: 0; accent-color: #35d6b4; }
   #bar output { width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
@@ -66,6 +67,8 @@
     <label>捏合靈敏度 <input id="sPinch" type="range" min="0.12" max="0.4" step="0.01"><output></output></label>
     <label>圖卡邊長 <input id="sCard" type="range" min="0.06" max="0.3" step="0.005"><output></output></label>
   </div>
+  <select id="selScene" aria-label="內建場景"><option value="">內建場景…</option></select>
+  <button id="btnAlbum">從相簿選照片</button><input id="fileAlbum" type="file" accept="image/*" hidden>
   <button id="btnReset">收回粒子</button>
   <button id="btnCenter">抓取中央（免手勢）</button>
   <button id="btnRecenter">重設空間定位</button>
@@ -88,6 +91,7 @@
     <li>清出至少 2～3 公尺的空間，站好後按啟動，允許相機與動作感測。</li>
     <li>照提示拿著手機<b>慢慢前後左右移動</b>，讓它認識空間，再放進眼鏡。</li>
     <li><b>抓取：</b>照片對準中央框，右手拇指與食指在照片旁捏合 0.7 秒。</li>
+    <li><b>內建場景：</b>沒有照片時，舉起張開的手掌停 1.5 秒，就會出現一個場景；收回後再做一次會換下一個。也可以輕觸螢幕，從面板選場景或相簿照片。</li>
     <li><b>放置：</b>照片會變成一顆光點停在指尖。捏住不放、轉頭選方向，<b>放開手指</b>場景就在眼前展開。</li>
     <li><b>走進去：</b>場景會直接在眼前展開、占滿視野，並固定在真實空間。可以前後左右走、蹲下看。</li>
     <li><b>換位置：</b>場景展開後握拳 1 秒，場景會收進手裡；移動或轉頭，<b>張開手</b>就在新位置展開。</li>
@@ -165,6 +169,15 @@ const CFG = {
   palmMove: 0.05,         // 手掌靜止容許的位移（佔畫面比例）
   pinchOff: 0.46,         // 放開門檻：畫面上的指距 ÷ 手掌長（捏合門檻在面板的「捏合靈敏度」調整）
 };
+/* 內建場景：file 是 scenes/ 裡的檔名。同名 .jpg 是畫面、.png 是距離。
+ * 只放 .jpg 也可以（加上 photo: true），會當成一般照片交給 AI 估算景深。 */
+const SCENES = [
+  { name: '極光湖畔', file: 'aurora' },
+  { name: '晨霧森林', file: 'forest' },
+  { name: '海底珊瑚', file: 'reef' },
+  { name: '霓虹街道', file: 'neon' },
+  { name: '星際荒原', file: 'space' },
+];
 const DEBUG = new URLSearchParams(location.search).has('debug'); // 網址加 ?debug 顯示 FPS
 
 const $ = id => document.getElementById(id);
@@ -209,6 +222,7 @@ const app = {
   fistStart: 0, fistLast: 0, fistAt: null,   // 握拳計時與位置
   grabStart: 0, grabLast: 0, grabAt: null,   // 單手捏合計時與位置
   needRelease: false,    // 收回後要先放開捏合，才能再次抓取
+  callArmed: true,       // 張掌叫出內建場景：手放下後才能再次觸發
   palmArmed: false, palmClear: 0, palmStart: 0, palmLast: 0, palmAnchor: null,
   countStart: 0,
   cooldownUntil: 0,
@@ -219,10 +233,10 @@ const statusText = () => ({
   WAIT: '等待鏡頭',
   SEARCH: !world.ready() ? '慢慢前後左右移動，讓手機認識空間'
     : !hands.ready ? (hands.error ? '手部追蹤無法載入' : '載入手部追蹤中')
-    : app.grabStart ? '抓取中，請捏住' : '把照片對準中央框，右手捏合',
+    : app.grabStart ? '抓取中，請捏住' : app.palmStart ? '張掌停住，叫出內建場景' : '捏合抓照片，或張掌叫出場景',
   FRAMING: '框選中：保持不動或雙手捏合',
   COUNTDOWN: '即將擷取，請保持頭部不動',
-  COMPUTING: cloud?.held ? '捏住不放，轉頭選擇位置' : app.useAI ? 'AI 計算景深中，完成後在此展開' : '計算景深中',
+  COMPUTING: cloud?.held ? '捏住不放，轉頭選擇位置' : cloud?.exact ? '展開場景中' : app.useAI ? 'AI 計算景深中，完成後在此展開' : '計算景深中',
   HELD: cloud?.held?.fist ? '移動或轉頭選位置，張開手釋放' : '準備好了，放開手指釋放場景',
   EXPAND: '展開中',
   DONE: world.on ? '場景已固定在現實空間（' + app.resultMode + '）' : '3D 場景完成（' + app.resultMode + '）',
@@ -246,7 +260,7 @@ function resetScan(why) {
 function backToSearch() {
   store.set('vrg3d-live', null);
   clearCloud();
-  app.needRelease = true;
+  app.needRelease = true; app.callArmed = false; app.palmLast = performance.now();
   app.cooldownUntil = performance.now() + 800;   // 避免收回後立刻又觸發
   setState('SEARCH');
 }
@@ -396,7 +410,8 @@ function updateGestures(now) {
   if (hasCloud()) { if (!world.on) updateWalkHands(now); return updatePalmReset(now); }
   if (app.state !== 'SEARCH' && app.state !== 'FRAMING') return;
   if (now < app.cooldownUntil || !world.ready()) return;
-  if (updateFraming(now)) { app.grabStart = 0; return; }
+  if (updateFraming(now)) { app.grabStart = app.palmStart = 0; return; }
+  if (updatePalmPreset(now)) { app.grabStart = 0; return; }
   updateGrab(now);
 }
 
@@ -553,18 +568,78 @@ function capture(box) {
   return c;
 }
 
+/* 內建場景與相簿照片：不經過鏡頭，直接在眼前展開 */
+const presets = { at: -1, busy: false, cache: new Map() };
+async function loadPicture(url, max) {
+  const img = new Image(); img.src = url; await img.decode();
+  const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement('canvas');
+  c.width = Math.max(2, Math.round(img.naturalWidth * k)); c.height = Math.max(2, Math.round(img.naturalHeight * k));
+  c.getContext('2d', { willReadFrequently: true }).drawImage(img, 0, 0, c.width, c.height);
+  return c;
+}
+async function loadPreset(i) {
+  const def = SCENES[i];
+  if (presets.cache.has(i)) return presets.cache.get(i);
+  const [photo, d] = await Promise.all([loadPicture(`scenes/${def.file}.jpg`, CFG.captureMax), def.photo ? null : loadPicture(`scenes/${def.file}.png`, 4096)]);
+  const got = { name: def.name, photo };
+  if (d) {                                                      // 距離存在紅（高位）與綠（低位）兩個色版
+    const p = d.getContext('2d').getImageData(0, 0, d.width, d.height).data, data = new Float32Array(d.width * d.height);
+    for (let k = 0; k < data.length; k++) data[k] = (p[k * 4] * 256 + p[k * 4 + 1]) / 65535;
+    got.depth = { data, width: d.width, height: d.height, exact: true };
+  }
+  presets.cache.set(i, got);
+  return got;
+}
+/** 沒有場景、且定位已就緒時才能展開 */
+function showPicture(given) {
+  if (!video.videoWidth || app.state === 'WAIT') return;
+  clearCloud(); app.box = app.dwellAnchor = app.lastOpen = null;
+  const s = coverScale(), a = given.photo.width / given.photo.height;       // 依照片比例決定一開始出現的範圍
+  const hw = Math.min(view.eyeW * CFG.grabBox / 2, view.H * CFG.grabBox / 2 * a), hh = hw / a;
+  const x = hw / (video.videoWidth * s), y = hh / (video.videoHeight * s);
+  return captureAndProject({ x0: .5 - x, y0: .5 - y, x1: .5 + x, y1: .5 + y }, null, given);
+}
+async function openPreset(i) {
+  if (presets.busy) return;
+  if (!world.ready()) { app.note = '請先慢慢移動手機，等定位完成再開場景'; return; }
+  presets.busy = true; presets.at = i;
+  const job = app.jobId;
+  if (app.state === 'SEARCH') app.note = '載入場景：' + SCENES[i].name;
+  try {
+    const given = await loadPreset(i);
+    if (job === app.jobId) showPicture(given);
+  } catch (e) { console.warn('場景載入失敗', e); app.note = '場景載入失敗，請檢查網路後再試'; }
+  presets.busy = false;
+}
+const nextPreset = () => openPreset((presets.at + 1) % SCENES.length);
+/** 沒有場景時，張開手掌靜止 1.5 秒：叫出下一個內建場景。收回場景後手要先放下 */
+function updatePalmPreset(now) {
+  const open = hands.list.filter(h => h.palmOpen && h.upright);
+  if (hands.list.length !== 1 || open.length !== 1 || presets.busy) {
+    if (now - app.palmLast > 300) { app.palmStart = 0; app.callArmed = true; }
+    return false;
+  }
+  app.palmLast = now;
+  if (!app.callArmed) return false;
+  const c = open[0].center, k = app.palmAnchor;
+  if (!app.palmStart || Math.hypot(c.x - k.x, c.y - k.y) > CFG.palmMove) { app.palmStart = now; app.palmAnchor = c; }
+  else if (now - app.palmStart >= CFG.palmMs) { app.palmStart = 0; app.callArmed = false; nextPreset(); }
+  return true;
+}
+
 let skipAI = null;   // 運算途中切到 Mock 時呼叫，立即結束等待
 /** box：擷取範圍；pullAt：捏合點，粒子會被拉向這裡（影片正規化座標） */
-async function captureAndProject(box, pullAt) {
+async function captureAndProject(box, pullAt, given) {
   const id = ++app.jobId;
-  const photo = capture(box);
+  const photo = given?.photo || capture(box);
   app.box = null;
   app.palmArmed = false; app.palmClear = app.palmStart = 0;
-  createCloud(photo, box, pullAt);      // 粒子先貼在原照片位置，等待深度時微微鬆開
+  createCloud(photo, box, pullAt); cloud.exact = !!given?.depth;      // 粒子先貼在原照片位置，等待深度時微微鬆開
   setState('COMPUTING');
   const started = performance.now();
   let depth = null, reason = '';
-  if (app.useAI) {
+  if (given?.depth) depth = given.depth;                        // 內建場景已有精確距離，不需要 AI
+  else if (app.useAI) {
     let timer;
     try {
       depth = await Promise.race([
@@ -582,7 +657,8 @@ async function captureAndProject(box, pullAt) {
   await new Promise(r => setTimeout(r, Math.max(0, 500 - (performance.now() - started))));
   if (id !== app.jobId) return;         // 期間已重置，丟棄結果
   skipAI = null;
-  app.resultMode = depth ? 'AI 景深' : 'Mock 亮度';
+  app.resultMode = given?.depth ? given.name : depth ? 'AI 景深' : 'Mock 亮度';
+  
   cloud.depth = depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth);
   if (cloud.held) return setState('HELD', reason);              // 還捏著：等放開手指再展開
   buildScene();
@@ -599,7 +675,9 @@ function luminance(photo) {
 }
 
 /** 把深度縮放到粒子格點，模糊後正規化成 0~1（1 = 近） */
-function depthGrid({ data, width, height }, w, h, isMock) {
+function depthGrid({ data, width, height, exact }, w, h, isMock) {
+  // 內建場景：直接取對應點，不混合前後景，輪廓才會乾淨
+  if (exact) return Float32Array.from({ length: w * h }, (_, i) => data[Math.floor(((i / w | 0) + 0.5) * height / h) * width + Math.floor((i % w + 0.5) * width / w)]);
   // 區域平均縮小
   let d = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -1755,7 +1833,7 @@ function buildScene() {
   // 自動決定大小：遠景照片拉近、近物照片推遠，讓主要表面都落在幾步路內
   const mid = [];
   for (let y = Math.floor(ny * 0.4); y < ny * 0.6; y++) for (let x = Math.floor(nx * 0.3); x < nx * 0.7; x++) mid.push(depth[y * nx + x]);
-  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * clamp(CFG.roomDepth * (m / near + (1 - m) / far), 0.4, 1.8);
+  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * (cloud.exact ? 1 : clamp(CFG.roomDepth * (m / near + (1 - m) / far), 0.4, 1.8));
   for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
     let z = S / (depth[i] / near + (1 - depth[i]) / far);
     const k = ky(y); if (k < 0) z = Math.min(z, eye / -k);      // 貼齊地板
@@ -2043,6 +2121,7 @@ function drawEyeHud(now) {
   if (app.state === 'SEARCH' && app.grabStart) ring(app.grabAt, (now - app.grabStart) / CFG.grabMs, warn);
   if (app.state === 'DONE' && app.fistStart) ring(app.fistAt, (now - app.fistStart) / CFG.fistMs, warn);
   if (app.veeStart) ring(app.veeAt, (now - app.veeStart) / CFG.veeMs, warn);
+  if (app.state === 'SEARCH' && app.palmStart && now - app.palmStart > 250) ring(app.palmAnchor, (now - app.palmStart) / CFG.palmMs, accent);
   if (hasCloud() && app.palmStart && now - app.palmStart > 250) ring(app.palmAnchor, (now - app.palmStart) / CFG.palmMs, '#ff8a8a');
 
   // 選取框
@@ -2167,6 +2246,18 @@ $('goAI').onclick = () => boot(true);
 $('goMock').onclick = () => boot(false);
 $('btnReset').onclick = resetScan;
 $('btnFull').onclick = enterFullscreen;
+SCENES.forEach((d, i) => $('selScene').add(new Option(d.name, i)));
+$('selScene').onchange = e => { const i = e.target.value; e.target.value = ''; if (i !== '') { $('bar').hidden = true; openPreset(+i); } };
+$('btnAlbum').onclick = () => $('fileAlbum').click();
+$('fileAlbum').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  $('bar').hidden = true;
+  const url = URL.createObjectURL(f);
+  try { await showPicture({ name: '相簿照片', photo: await loadPicture(url, CFG.captureMax) }); }
+  catch (err) { console.warn('照片無法開啟', err); app.note = '這張照片無法開啟，請換一張'; }
+  URL.revokeObjectURL(url);
+};
 $('btnCenter').onclick = () => {
   if (!video.videoWidth) return;
   clearCloud();
@@ -2284,7 +2375,7 @@ addEventListener('resize', resize);
 document.addEventListener('fullscreenchange', resize);
 
 if (!isSecureContext) $('startMsg').textContent = '目前不是 HTTPS 連線，瀏覽器會封鎖相機。請改用 https:// 網址（例如 GitHub Pages）。';
-if (DEBUG) window.__vrg = { card, resetCard, findCard, solveCard, CARD_BITS, focalPx, imu, analyseHand, fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
+if (DEBUG) window.__vrg = { openPreset, showPicture, presets, card, resetCard, findCard, solveCard, CARD_BITS, focalPx, imu, analyseHand, fill, setFill, setQuality, walkedOut, releaseHeld, setGain, calib, feedPose, stab, diag, isMoving, app, walk, step, world, get camera() { return camera; }, hands, ai, settings, view, CFG, gyro, get cloud() { return cloud; } };
 </script>
 </body>
 </html>
