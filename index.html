@@ -1796,7 +1796,8 @@ const CLOUD_VERT = `
 
     // 走進粒子時，身邊 0.8 公尺內的粒子往外讓開、圍繞著你，而不是消失
     vec3 away = p - uHead; float r = length(away), inside = 1.0 - smoothstep(0.0, 0.8, r);
-    if (r < 0.8) p = mix(p, uHead + away / max(r, 1e-3) * mix(0.45, 0.8, r / 0.8), f);
+    float spread = 1.0;                                 // 被推遠後看起來會變小，補縫開啟時照比例放大，表面才不會散成斑點
+    if (r < 0.8) { float to = mix(0.45, 0.8, r / 0.8); p = mix(p, uHead + away / max(r, 1e-3) * to, f); spread = mix(1.0, min(to / max(r, 0.1), 2.0), f * uSolid); }
 
     vec4 mv = viewMatrix * vec4(p, 1.0);
     gl_Position = projectionMatrix * mv;
@@ -1806,7 +1807,7 @@ const CLOUD_VERT = `
     size *= step(edge * f * 0.62, aRnd.z + 0.02);        // 邊緣隨機抽掉粒子，形成顆粒感
     size *= mix(1.0 - min(aExtra, 1.0), 1.0, f) * (aExtra > 1.5 ? uFresh : 1.0);                   // 背景與側面的補充粒子，展開時才長出來
     // 太靠近的粒子縮小，不擋視線也不拖慢畫面。補縫開啟時，0.5 公尺以外維持原大小，走近牆面才不會變成網狀
-    size *= mix(1.0, 1.0 - 0.6 * mix(inside, 1.0 - smoothstep(0.25, 0.5, r), uSolid), f);
+    size *= mix(1.0, 1.0 - 0.6 * mix(inside, 1.0 - smoothstep(0.25, 0.5, r), uSolid), f) * spread;
     gl_PointSize = size <= 0.0 ? 0.0 : clamp(size * uPx / max(-mv.z, 0.05), 1.5, uPx * 0.08);
     if (size <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);   // 大小為 0 的點仍會被畫成 1 像素，移出畫面才會真的消失
 
@@ -1837,9 +1838,10 @@ const seam = { target: null, scene: null, mat: null };
 function initSeam() {
   seam.target = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.NearestFilter });
   seam.mat = new THREE.ShaderMaterial({
-    uniforms: { map: { value: seam.target.texture }, off: { value: 0 }, fill: { value: 1 }, top: { value: 5 } },
+    uniforms: { map: { value: seam.target.texture }, off: { value: 0 }, fill: { value: 1 }, top: { value: 5 },
+      back: { value: null }, hasBack: { value: 0 }, eye: { value: 1.5 }, radius: { value: 5 }, toScene: { value: new THREE.Matrix4() }, head: { value: new THREE.Vector3() } },
     vertexShader: 'uniform float off; varying vec2 vUv; void main() { vUv = vec2(uv.x * 0.5 + off, uv.y); gl_Position = vec4(position.xy, 0.0, 1.0); }',
-    fragmentShader: `uniform sampler2D map; uniform float fill, top, off; varying vec2 vUv;
+    fragmentShader: `uniform sampler2D map, back; uniform float fill, top, off, hasBack, eye, radius; uniform mat4 toScene; uniform vec3 head; varying vec2 vUv;
       void main() {
         vec4 c = texture2D(map, vUv);
         if (c.a < 0.985 && fill > 0.0) for (float l = 1.0; l <= 6.0; l += 1.0) {
@@ -1847,6 +1849,16 @@ function initSeam() {
           float m = exp2(l) * 0.5 / float(textureSize(map, 0).x);                   // 不取到另一眼的畫面
           vec4 s = textureLod(map, vec2(clamp(vUv.x, off + m, off + 0.5 - m), vUv.y), l);
           c += s / max(s.a, 1e-3) * (1.0 - c.a) * smoothstep(0.35, 0.75, s.a) * fill;   // 周圍大多有粒子才補，場景外圍不會往外長
+        }
+        if (c.a < 0.985 && hasBack > 0.5) {                                          // 還有洞：看穿到後面的底
+          vec4 q = toScene * vec4((vUv.x - off) * 4.0 - 1.0, vUv.y * 2.0 - 1.0, 1.0, 1.0);
+          vec3 o = head - vec3(0.0, eye, 0.0), d = normalize(q.xyz / q.w - head);
+          float ol = length(o); if (ol > radius * 0.9) o *= radius * 0.9 / ol;       // 走到圓牆外也看得到
+          float b = dot(o, d), k = -b + sqrt(max(b * b - dot(o, o) + radius * radius, 0.0));
+          if (d.y < 0.0) k = min(k, max(-(o.y + eye) / d.y, 0.0));                   // 碰到地板
+          vec3 h = normalize(o + d * k);
+          vec4 s = textureLod(back, vec2(atan(h.x, -h.z) / 6.2831853 + 0.5, asin(clamp(h.y, -1.0, 1.0)) / 3.1415927 + 0.5), 0.0);
+          c += vec4(s.rgb, 1.0) * s.a * (1.0 - c.a) * fill;
         }
         gl_FragColor = c;
       }`,
@@ -1857,6 +1869,28 @@ function initSeam() {
   const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), seam.mat); quad.frustumCulled = false;
   seam.scene.add(quad);
 }
+/**
+ * 照片場景的「底」：物體後面沒拍到、粒子也補不到的大洞，用照片裡較遠的背景顏色墊著，不會看到現實畫面。
+ * 固定在場景裡（地板＋一圈圓牆），走動時不會跟著人移動。
+ */
+function buildBack(zs, tx, ty, eye) {
+  const { nx, ny, col } = cloud, n = nx * ny, W = 128, H = 64, r = Math.max(2, Math.round(nx * 0.04));
+  const blur = a => boxBlur(boxBlur(a, nx, ny, r), nx, ny, r), wt = Float32Array.from(zs, z => z * z * z);   // 越遠權重越大，顏色才會是背景而不是前面的物體
+  const sum = blur(wt), ch = [0, 1, 2].map(k => blur(wt.map((v, i) => v * col[i * 3 + k])));
+  const data = new Uint8Array(W * H * 4), at = photoMap(tx, ty);
+  for (let y = 0, j = 0; y < H; y++) for (let x = 0; x < W; x++, j += 4) {
+    const { u, v, side, out } = at(((x + 0.5) / W - 0.5) * 2 * Math.PI, ((y + 0.5) / H - 0.5) * Math.PI);
+    const i = clamp((1 - v) / 2 * ny | 0, 0, ny - 1) * nx + clamp((u + 1) / 2 * nx | 0, 0, nx - 1);
+    for (let k = 0; k < 3; k++) data[j + k] = ch[k][i] / sum[i] * 0.92;
+    data[j + 3] = settings.around ? 255 : side || out ? 0 : 255 * smooth(clamp((1 - Math.max(Math.abs(u), Math.abs(v))) / 0.3, 0, 1));   // 沒開環繞：只墊照片範圍，邊緣淡出
+  }
+  if (!seam.target) initSeam();
+  const t = new THREE.DataTexture(data, W, H); t.wrapS = THREE.RepeatWrapping; t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true;
+  const u = seam.mat.uniforms, far = Float32Array.from(zs).sort()[n * 0.85 | 0];
+  u.back.value?.dispose(); u.back.value = t; u.hasBack.value = 1; u.eye.value = eye; u.radius.value = clamp(far * 1.15, 3, 14);
+}
+function dropBack() { if (seam.mat) seam.mat.uniforms.hasBack.value = 0; }
+
 /** 把左右眼的粒子畫到暫存圖 */
 function drawSeam() {
   if (!seam.target) initSeam();
@@ -2044,6 +2078,20 @@ function applyGeometry({ pos, color, r4, w, gap, ex }, total, tx) {
   Object.assign(cloud, { total, tx, sortedAt: null });
   sortCloud(true);
 }
+/** 任意方向（左右 t、上下 p）對應到照片的哪個位置（-1～1）；超出照片的範圍用左右、上下鏡射接續 */
+function photoMap(tx, ty) {
+  const H = Math.atan(tx), V = Math.atan(ty), rest = 2 * Math.PI - 2 * H, M = Math.max(1, Math.round((rest / (2 * H) - 1) / 2) * 2 + 1), tile = rest / M;
+  return (t, p) => {
+    const a = Math.abs(t), side = a > H, k = Math.tan(p) / Math.cos(Math.min(a, H));
+    // 水平：一格一格左右翻面，剛好繞一圈接回來
+    let u = Math.tan(t) / tx;
+    if (side) { const s = (t > 0 ? t : t + 2 * Math.PI) - H, j = Math.floor(s / tile), f = s / tile - j; u = Math.tan((j % 2 ? f * 2 - 1 : 1 - f * 2) * H) / tx; }
+    // 垂直：超出上下緣後翻回來
+    let v = Math.atan(k); const over = Math.max(0, Math.abs(v) - V); if (over) v = Math.sign(v) * Math.max(0, V - over * 0.6);
+    return { u, v: Math.tan(v) / ty, side, over, out: over > 0 };
+  };
+}
+
 /**
  * 照片只拍到前方，其他方向用照片本身延伸：左右、上下像鏡子一樣往外翻，離照片越遠越模糊，
  * 接縫處顏色與距離都連續。這是氛圍，不是真實內容。
@@ -2055,17 +2103,12 @@ function surroundPhoto(zs, tx, ty, eye) {
     ch.push(Float32Array.from(zs, z => 1 / z));
     levels.push(r ? ch.map(a => boxBlur(boxBlur(a, nx, ny, r), nx, ny, r)) : ch);
   }
-  const H = Math.atan(tx), V = Math.atan(ty), rest = 2 * Math.PI - 2 * H, M = Math.max(1, Math.round((rest / (2 * H) - 1) / 2) * 2 + 1), tile = rest / M;
+  const H = Math.atan(tx), at = photoMap(tx, ty);
   const pts = [], out = [];
   sphere(quality().around * 1.15 * (view.thin ? 0.5 : 1), (t, p, g) => {
     const a = Math.abs(t), side = a > H, k = Math.tan(p) / Math.cos(Math.min(a, H));
     if (!side && Math.abs(k) <= ty) return;                     // 照片本身的範圍
-    // 水平：一格一格左右翻面，剛好繞一圈接回來
-    let u = Math.tan(t) / tx;
-    if (side) { const s = (t > 0 ? t : t + 2 * Math.PI) - H, j = Math.floor(s / tile), f = s / tile - j; u = Math.tan((j % 2 ? f * 2 - 1 : 1 - f * 2) * H) / tx; }
-    // 垂直：超出上下緣後翻回來
-    let v = Math.atan(k); const over = Math.max(0, Math.abs(v) - V); if (over) v = Math.sign(v) * Math.max(0, V - over * 0.6);
-    v = Math.tan(v) / ty;
+    const { u, v, over } = at(t, p);
     const x = clamp((u + 1) / 2 * nx | 0, 0, nx - 1), y = clamp((1 - v) / 2 * ny | 0, 0, ny - 1), i = y * nx + x;
     const b = smooth(Math.hypot(Math.max(0, a - H), over) / 0.9) * 2, l = Math.min(1, b | 0), f = b - l, get = c => levels[l][c][i] * (1 - f) + levels[l + 1][c][i] * f;
     let R = 1 / get(3) / Math.cos(Math.min(a, H)), top = R * 1.4; R = Math.min(R / Math.cos(p), top);
@@ -2146,6 +2189,17 @@ function buildScene() {
     extra.length = 0; extra.push(...out);
   }
 
+  // 很斜的表面：相鄰兩顆粒子前後拉得很開，中間插入粒子接起來，從側面看才不會有斑點狀的洞
+  const links = [], reach = 3 * 2 * tx / nx;
+  for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) for (const o of [x + 1 < nx ? i + 1 : i, y + 1 < ny ? i + nx : i]) {
+    const d = zs[o] - zs[i], m = Math.min(8, Math.abs(d) / (reach * zs[i]) | 0);
+    if (Math.max(zs[o], zs[i]) > Math.min(zs[o], zs[i]) * EDGE) continue;   // 真正的輪廓不能接，否則前後景會黏在一起
+    for (let k = 1; k <= m; k++) { const f = k / (m + 1); links.push([f < 0.5 ? i : o, zs[i] + d * f, f < 0.5 ? i : o, 1, 1.8]); }
+  }
+  cloud.links = links.length;
+  const spare = Math.min(1, most * 0.8 / links.length);
+  let acc = 0; for (const l of links) if ((acc += spare) >= 1) { acc -= 1; extra.push(l); }
+
   const around = settings.around ? surroundPhoto(zs, tx, ty, eye) : null, side = sides ? sides.parts.reduce((k, p) => k + p.col.length / 3, 0) : 0;
   const more = side + (around ? around.col.length / 3 : 0);
   const total = n + extra.length + more;
@@ -2165,8 +2219,8 @@ function buildScene() {
     for (const o of [(i + 1) % nx ? i + 1 : i, i + nx < n ? i + nx : i]) { const d = Math.abs(zs[o] - zs[i]); if (d < zs[i] * 0.22) dz = Math.max(dz, d); }
     gap[i] *= clamp(Math.sqrt(1 + (dz / gap[i]) ** 2) * 0.9, 1, 4);
   }
-  extra.forEach(([i, z, c, shade], m) => {
-    const j = n + m; put(j, i, z); ex[j] = 1;
+  extra.forEach(([i, z, c, shade, big = 1], m) => {
+    const j = n + m; put(j, i, z); gap[j] *= big; ex[j] = 1;
     for (let k = 0; k < 3; k++) color[j * 3 + k] = col[c * 3 + k] * shade;
     for (let k = 0; k < 4; k++) r4[j * 4 + k] = Math.random();
   });
@@ -2190,6 +2244,7 @@ function buildScene() {
     for (const [dx, dy] of N) { const X = x + dx, Y = y + dy; if (X >= 0 && Y >= 0 && X < nx && Y < ny) { const z = zs[Y * nx + X]; if (z < lo) lo = z; if (z > hi) hi = z; } }
     if (zs[i] > lo * 1.08 && zs[i] < hi / 1.08) gap[i] = 0;
   }
+  buildBack(zs, tx, ty, eye);
   cloud.u.uSides.value = around ? 1.3333 : sides ? 1 : 0;       // 1.3333：邊緣完全不散開
   applyGeometry({ pos, color, r4, w, gap, ex }, total, tx);
   // 每一直行在眼睛高度的距離，用來判斷是否走到場景背後
@@ -2238,6 +2293,7 @@ function sortCloud(force) {
 }
 
 function clearCloud() {
+  dropBack();
   if (cloud) { fill.job++; stopFill(); fill.note = ''; clearTimeout(refillTimer); }
   resetWalk();
   if (!cloud) return;
@@ -2317,7 +2373,13 @@ function renderGL(now) {
     renderer.setScissor(e ? eyeW : 0, 0, eyeW, H);
     renderer.render(bgScene, bgCam);
     if (solid) {
-      seam.mat.uniforms.off.value = e / 2;
+      const su = seam.mat.uniforms, eyeCam = e ? stereo.cameraR : stereo.cameraL;
+      su.off.value = e / 2;
+      if (su.hasBack.value) {
+        const inv = cloud.u.uAnchor.value.clone().invert();
+        su.toScene.value.copy(eyeCam.projectionMatrix).invert().premultiply(eyeCam.matrixWorld).premultiply(inv);
+        su.head.value.setFromMatrixPosition(eyeCam.matrixWorld).applyMatrix4(inv);
+      }
       renderer.render(seam.scene, bgCam);
     } else if (cloud) renderer.render(scene, e ? stereo.cameraR : stereo.cameraL);
   }
