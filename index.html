@@ -78,6 +78,7 @@
   <button id="btnLite"></button>
   <button id="btnFill"></button>
   <button id="btnAround"></button>
+    <button id="btnSolid"></button>
     <button id="btnCard">圖卡定位：開</button>
   <button id="btnMode"></button>
   <button id="btnGyro"></button>
@@ -202,7 +203,7 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, around: true, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, around: true, solid: true, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -1761,7 +1762,7 @@ const CLOUD_VERT = `
   uniform float uGrain;     // 光點使用的粒子比例
   uniform vec3 uHead;       // 使用者頭部位置
   uniform vec3 uPull;       // 從照片中心指向捏合點
-  uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist, uSides, uFresh, uBall;
+  uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist, uSides, uFresh, uBall, uSolid;
   varying vec3 vColor; varying float vGlow;
   void main() {
     vec2 c = position.xy - 0.5;
@@ -1804,7 +1805,8 @@ const CLOUD_VERT = `
     float size = mix(mix(uSrcGap, BALL * (0.07 + 0.07 * h.w) * step(fract(h.x * 17.3 + h.w * 31.1), uGrain), uBall), aGap, f) * mix(2.5, 1.35, max(loose, edge * f)) * (1.0 + 0.18 * edge * sin(t * 1.6));
     size *= step(edge * f * 0.62, aRnd.z + 0.02);        // 邊緣隨機抽掉粒子，形成顆粒感
     size *= mix(1.0 - min(aExtra, 1.0), 1.0, f) * (aExtra > 1.5 ? uFresh : 1.0);                   // 背景與側面的補充粒子，展開時才長出來
-    size *= mix(1.0, 1.0 - 0.6 * inside, f);             // 身邊的粒子縮小，不擋視線也不拖慢畫面
+    // 太靠近的粒子縮小，不擋視線也不拖慢畫面。補縫開啟時，0.5 公尺以外維持原大小，走近牆面才不會變成網狀
+    size *= mix(1.0, 1.0 - 0.6 * mix(inside, 1.0 - smoothstep(0.25, 0.5, r), uSolid), f);
     gl_PointSize = size <= 0.0 ? 0.0 : clamp(size * uPx / max(-mv.z, 0.05), 1.5, uPx * 0.08);
     if (size <= 0.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);   // 大小為 0 的點仍會被畫成 1 像素，移出畫面才會真的消失
 
@@ -1826,6 +1828,54 @@ const CLOUD_FRAG = `
     float halo = (1.0 - r) * (1.0 - r) * vGlow;
     gl_FragColor = vec4(vColor * (core + halo), core) * uAlpha;
   }`;
+
+/**
+ * 補縫：粒子先畫到一張暫存圖，再貼到畫面上。沒被粒子蓋滿的像素，用周圍粒子的顏色填滿。
+ * 顏色取自逐級縮小的暫存圖（mipmap）：小縫用細的一級，寬縫用粗的一級，所以只多一次繪製。
+ */
+const seam = { target: null, scene: null, mat: null };
+function initSeam() {
+  seam.target = new THREE.WebGLRenderTarget(4, 4, { depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.NearestFilter });
+  seam.mat = new THREE.ShaderMaterial({
+    uniforms: { map: { value: seam.target.texture }, off: { value: 0 }, fill: { value: 1 }, top: { value: 5 } },
+    vertexShader: 'uniform float off; varying vec2 vUv; void main() { vUv = vec2(uv.x * 0.5 + off, uv.y); gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `uniform sampler2D map; uniform float fill, top, off; varying vec2 vUv;
+      void main() {
+        vec4 c = texture2D(map, vUv);
+        if (c.a < 0.985 && fill > 0.0) for (float l = 1.0; l <= 6.0; l += 1.0) {
+          if (l > top || c.a > 0.985) break;
+          float m = exp2(l) * 0.5 / float(textureSize(map, 0).x);                   // 不取到另一眼的畫面
+          vec4 s = textureLod(map, vec2(clamp(vUv.x, off + m, off + 0.5 - m), vUv.y), l);
+          c += s / max(s.a, 1e-3) * (1.0 - c.a) * smoothstep(0.35, 0.75, s.a) * fill;   // 周圍大多有粒子才補，場景外圍不會往外長
+        }
+        gl_FragColor = c;
+      }`,
+    transparent: true, depthTest: false, depthWrite: false,
+    blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  });
+  seam.scene = new THREE.Scene();
+  const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), seam.mat); quad.frustumCulled = false;
+  seam.scene.add(quad);
+}
+/** 把左右眼的粒子畫到暫存圖 */
+function drawSeam() {
+  if (!seam.target) initSeam();
+  const t = seam.target, w = glCanvas.width, h = glCanvas.height, half = w / 2;
+  if (t.width !== w || t.height !== h) t.setSize(w, h);
+  t.scissorTest = true;
+  for (let e = 0; e < 2; e++) {
+    t.viewport.set(e ? half : 0, 0, half, h);
+    t.scissor.set(e ? half : 0, 0, half, h);
+    t.texture.generateMipmaps = !!e;                            // 兩眼都畫完才縮圖
+    renderer.setRenderTarget(t);
+    renderer.setClearColor(0x000000, 0);                        // 一定要清成透明，否則會蓋住後面的鏡頭畫面
+    renderer.clear();
+    renderer.render(scene, e ? stereo.cameraR : stereo.cameraL);
+  }
+  renderer.setRenderTarget(null);
+  renderer.setClearColor(0x000000, 1);
+  seam.mat.uniforms.top.value = clamp(Math.ceil(Math.log2(h / 14)), 3, 6);  // 最寬約補到畫面高度的 7%
+}
 
 /** 將照片取樣成粒子；所有動畫都在 GPU 上算，CPU 每幀只更新幾個數值 */
 function createCloud(photo, box, pullAt) {
@@ -1855,7 +1905,7 @@ function createCloud(photo, box, pullAt) {
   const mat = new THREE.ShaderMaterial({
     vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
     uniforms: { uSrc: u(new THREE.Vector4()), uPull: u(new THREE.Vector3()), uHead: u(new THREE.Vector3()), uGrain: u(0), uCapture: u(new THREE.Matrix4()), uAnchor: u(new THREE.Matrix4()),
-      uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uSides: u(0), uFresh: u(1), uBall: u(0) },
+      uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uSides: u(0), uFresh: u(1), uBall: u(0), uSolid: u(0) },
     transparent: true, depthTest: false, depthWrite: false,
     blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,  // 預乘 alpha
   });
@@ -1965,7 +2015,7 @@ function buildPano() {
     // 傾斜表面的粒子間距較大，放大粒子避免看到縫隙
     const o = Math.max(1, Math.round(g / Math.PI * h)); let dz = 0;
     for (const q of [dist[i - x + (x + o) % w], y + o < h ? dist[i + o * w] : r]) { const d = Math.abs(q - r); if (q && d < r * 0.2) dz = Math.max(dz, d); }
-    const c = Math.cos(p), R = r * S, gap = g * R * clamp(Math.sqrt(1 + (dz / (g * r)) ** 2) * 0.9, 1, 2.6);
+    const c = Math.cos(p), R = r * S, gap = g * R * clamp(Math.sqrt(1 + (dz / (g * r)) ** 2) * 0.9, 1, 4);
     P.push(Math.sin(t) * c * R, Math.max(0, eye + Math.sin(p) * R), -Math.cos(t) * c * R);
     C.push(rgb[i * 4], rgb[i * 4 + 1], rgb[i * 4 + 2]); G.push(gap); U.push(t / Math.PI / 2 + 0.5, p / Math.PI + 0.5, 0); E.push(layer);
   };
@@ -2113,7 +2163,7 @@ function buildScene() {
     // 傾斜表面的粒子間距較大，放大粒子避免從側面看到縫隙
     let dz = 0;
     for (const o of [(i + 1) % nx ? i + 1 : i, i + nx < n ? i + nx : i]) { const d = Math.abs(zs[o] - zs[i]); if (d < zs[i] * 0.22) dz = Math.max(dz, d); }
-    gap[i] *= clamp(Math.sqrt(1 + (dz / gap[i]) ** 2) * 0.9, 1, 2.6);
+    gap[i] *= clamp(Math.sqrt(1 + (dz / gap[i]) ** 2) * 0.9, 1, 4);
   }
   extra.forEach(([i, z, c, shade], m) => {
     const j = n + m; put(j, i, z); ex[j] = 1;
@@ -2204,6 +2254,7 @@ function animateCloud(now) {
   u.uTime.value = (now - cloud.born) / 1000;
   u.uPx.value = view.H * view.glDpr / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
   u.uAlpha.value = 1;
+  u.uSolid.value = settings.solid ? 1 : 0;
   u.uHead.value.copy(camera.position);
   u.uFresh.value = cloud.freshAt ? smooth((now - cloud.freshAt) / 1500) : 1;
   const HOVER = 0.42;                                           // 等待深度時的鬆散程度
@@ -2254,16 +2305,21 @@ function renderGL(now) {
   stereo.update(camera);
 
   renderer.resetState();                // 與定位引擎共用同一個 WebGL，先還原狀態
+  view.shift = Math.round(settings.shift * eyeW);
+  const solid = cloud && settings.solid && ['EXPAND', 'DONE'].includes(app.state) && k > 0.5;   // 飛散與收回時保持顆粒感
+  if (solid) { drawSeam(); seam.mat.uniforms.fill.value = smooth((k - 0.5) * 2); }
   renderer.setScissorTest(false);
   renderer.clear();
   renderer.setScissorTest(true);
-  view.shift = Math.round(settings.shift * eyeW);
   for (let e = 0; e < 2; e++) {
     // viewport 可往鼻側內移以配合瞳距；scissor 固定為半邊，兩眼不會互相蓋到
     renderer.setViewport(e ? eyeW - view.shift : view.shift, 0, eyeW, H);
     renderer.setScissor(e ? eyeW : 0, 0, eyeW, H);
     renderer.render(bgScene, bgCam);
-    if (cloud) { renderer.render(scene, e ? stereo.cameraR : stereo.cameraL); }
+    if (solid) {
+      seam.mat.uniforms.off.value = e / 2;
+      renderer.render(seam.scene, bgCam);
+    } else if (cloud) renderer.render(scene, e ? stereo.cameraR : stereo.cameraL);
   }
 }
 
@@ -2515,6 +2571,9 @@ $('btnLite').onclick = () => { const k = Object.keys(CFG.quality); setQuality(k[
 function showAround() { $('btnAround').textContent = '照片環繞：' + (settings.around ? '開' : '關'); }
 showAround();
 $('btnAround').onclick = () => { settings.around = !settings.around; showAround(); saveSettings(); if (cloud?.base) buildScene(); };
+function showSolid() { $('btnSolid').textContent = '補縫隙：' + (settings.solid ? '開' : '關'); }
+showSolid();
+$('btnSolid').onclick = () => { settings.solid = !settings.solid; showSolid(); saveSettings(); };
 function showCard() { $('btnCard').textContent = '圖卡定位：' + (settings.card ? '開' : '關'); }
 showCard();
 $('btnCard').onclick = () => { settings.card = !settings.card; resetCard(); showCard(); saveSettings(); };
