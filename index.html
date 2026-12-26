@@ -79,6 +79,7 @@
   <button id="btnFill"></button>
   <button id="btnAround"></button>
     <button id="btnSolid"></button>
+    <button id="btnGrand"></button>
     <button id="btnCard">圖卡定位：開</button>
   <button id="btnMode"></button>
   <button id="btnGyro"></button>
@@ -150,6 +151,8 @@ const CFG = {
   collapseMs: 900,        // 收回動畫的時間
   nearDist: 1.0,          // 照片中最近的東西，離擷取時的站立位置多遠（公尺）
   roomDepth: 3.0,         // 不論照片拍得多遠，正前方主要表面都調整到離拍攝點這麼遠（公尺）
+  grandMs: 3400,          // 壯闊模式的展開時間：從正前方往兩側、頭頂、身後一路鋪開
+  grandTan: 1.0,          // 壯闊模式的照片視角（約 90 度），山和天空才會高過頭頂
   photoTan: 0.65,         // 假設的照片視角（半角正切值，0.65 約等於 66 度）
   eyeHeight: 1.5,         // 沒有空間定位時假設的眼睛高度（公尺）
   trackTimeout: 25000,    // 空間定位超過此時間仍無法啟動，就改用備援模式
@@ -203,7 +206,7 @@ const quality = () => CFG.quality[settings.quality];
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 // 使用者微調過的參數存在 localStorage（沿用第一版調好的視差與畫面內移）
-const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, around: true, solid: true, card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
+const settings = { relief: 0.55, size: 1, sep: 0.064, shift: 0, dist: -0.2, step: true, quality: 'ultra', fill: false, pinch: 0.24, around: true, solid: true, grand: 'auto', card: true, cardSize: 0.16 };   // pinch：指距小於手掌長的幾成才算捏合，越小越不容易觸發
 try {
   const v1 = JSON.parse(localStorage.getItem('vrg3d') || '{}'), v2 = JSON.parse(localStorage.getItem('vrg3d-v2') || '{}'), v3 = JSON.parse(localStorage.getItem('vrg3d-v3') || '{}');
   if ('shift' in v1) settings.shift = v1.shift;
@@ -667,7 +670,7 @@ async function loadPreset(i) {
     const w = d.width, h = d.height / 2, read = c => c.getContext('2d').getImageData(0, 0, w, h * 2).data, p = read(d);
     const dist = new Float32Array(w * h * 2), near = 1.6, far = 1 / 8.45;
     for (let k = 0; k < dist.length; k++) { const v = (p[k * 4] * 256 + p[k * 4 + 1]) / 65535; dist[k] = v ? 1 / (far + v * (near - far)) : 0; }
-    got.pano = { w, h, dist, rgb: read(pic) };
+    got.pano = { w, h, dist, rgb: read(pic), name: def.name };
     const front = got.photo = document.createElement('canvas'); front.width = w; front.height = h;      // 起飛動畫用的長條全景
     front.getContext('2d', { willReadFrequently: true }).drawImage(pic, 0, 0);
   }
@@ -762,7 +765,7 @@ async function captureAndProject(box, pullAt, given) {
   skipAI = null;
   app.resultMode = given?.pano ? given.name : depth ? 'AI 景深' : 'Mock 亮度';
   
-  cloud.depth = cloud.pano ? true : depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth);
+  cloud.depth = cloud.pano ? true : depthGrid(depth || luminance(photo), cloud.nx, cloud.ny, !depth); cloud.mock = !depth; cloud.rawFar = depth ? farRatio(depth.data) : 1;
   if (cloud.held) return setState('HELD', reason);              // 還捏著：等放開手指再展開
   buildScene();
   setState('EXPAND', reason);
@@ -778,6 +781,11 @@ function luminance(photo) {
 }
 
 /** 把深度縮放到粒子格點，模糊後正規化成 0~1（1 = 近） */
+/** 最遠處的原始景深值占最近處的比例：天空幾乎是 0，室內的牆和地板明顯大於 0 */
+function farRatio(d) {
+  const s = Float32Array.from({ length: 4000 }, (_, i) => d[i * d.length / 4000 | 0]).sort();
+  return s[80] / Math.max(s[3920], 1e-6);
+}
 function depthGrid({ data, width, height }, w, h, isMock) {
   // 區域平均縮小
   let d = new Float32Array(w * h);
@@ -1727,7 +1735,7 @@ function initThree(context) {
   bgCam = new THREE.Camera();
 
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(50, 1, 0.05, 20);
+  camera = new THREE.PerspectiveCamera(50, 1, 0.05, 300);
   camera.focus = SRC_DIST;
   stereo = new THREE.StereoCamera();
   walk.pos = new THREE.Vector3(); card.off = new THREE.Vector3(); world.pos = new THREE.Vector3(); world.quat = new THREE.Quaternion();
@@ -1762,7 +1770,7 @@ const CLOUD_VERT = `
   uniform float uGrain;     // 光點使用的粒子比例
   uniform vec3 uHead;       // 使用者頭部位置
   uniform vec3 uPull;       // 從照片中心指向捏合點
-  uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist, uSides, uFresh, uBall, uSolid;
+  uniform float uForm, uScatter, uTime, uPx, uSrcGap, uScan, uDist, uSides, uFresh, uBall, uSolid, uWave;
   varying vec3 vColor; varying float vGlow;
   void main() {
     vec2 c = position.xy - 0.5;
@@ -1785,7 +1793,10 @@ const CLOUD_VERT = `
     dst = (uAnchor * vec4(dst, 1.0)).xyz;
 
     // 每顆粒子出發時間不同，聚合時才有流動感
-    float f = clamp(uForm * 1.35 - aRnd.y * 0.35, 0.0, 1.0);
+    // 壯闊模式（uWave = 1）：正前方先出現，再往兩側、頭頂、身後鋪開
+    float turn = acos(clamp(-aWorld.z / max(length(vec3(aWorld.x, max(aWorld.y - 1.5, 0.0), aWorld.z)), 1e-3), -1.0, 1.0)) / 3.1416;
+    float lag = mix(0.35, 1.0, uWave), late = mix(aRnd.y, turn * 0.8 + aRnd.y * 0.2, uWave);
+    float f = clamp(uForm * (1.0 + lag) - late * lag, 0.0, 1.0);
     f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
     // 飛散：從照片炸開、帶旋繞，部分粒子被拉向捏合的手指
@@ -1887,7 +1898,7 @@ function buildBack(zs, tx, ty, eye) {
   if (!seam.target) initSeam();
   const t = new THREE.DataTexture(data, W, H); t.wrapS = THREE.RepeatWrapping; t.minFilter = t.magFilter = THREE.LinearFilter; t.needsUpdate = true;
   const u = seam.mat.uniforms, far = Float32Array.from(zs).sort()[n * 0.85 | 0];
-  u.back.value?.dispose(); u.back.value = t; u.hasBack.value = 1; u.eye.value = eye; u.radius.value = clamp(far * 1.15, 3, 14);
+  u.back.value?.dispose(); u.back.value = t; u.hasBack.value = 1; u.eye.value = eye; u.radius.value = clamp(far * 1.15, 3, cloud.grand ? 120 : 14);
 }
 function dropBack() { if (seam.mat) seam.mat.uniforms.hasBack.value = 0; }
 
@@ -1939,7 +1950,7 @@ function createCloud(photo, box, pullAt) {
   const mat = new THREE.ShaderMaterial({
     vertexShader: CLOUD_VERT, fragmentShader: CLOUD_FRAG,
     uniforms: { uSrc: u(new THREE.Vector4()), uPull: u(new THREE.Vector3()), uHead: u(new THREE.Vector3()), uGrain: u(0), uCapture: u(new THREE.Matrix4()), uAnchor: u(new THREE.Matrix4()),
-      uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uSides: u(0), uFresh: u(1), uBall: u(0), uSolid: u(0) },
+      uForm: u(0), uScatter: u(0), uTime: u(0), uDist: u(SRC_DIST), uPx: u(1), uSrcGap: u(0), uScan: u(0), uAlpha: u(1), uSides: u(0), uFresh: u(1), uBall: u(0), uSolid: u(0), uWave: u(0) },
     transparent: true, depthTest: false, depthWrite: false,
     blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,  // 預乘 alpha
   });
@@ -2041,15 +2052,18 @@ function panoBackdrop({ w, h, dist, rgb }) {
 /** 360 度場景：每個方向一顆粒子，加上被擋住的第二層，走動時物體後面也有東西 */
 function buildPano() {
   const { w, h, dist, rgb } = cloud.pano, S = settings.size, budget = quality().pano * (view.thin ? 0.5 : 1), eye = cloud.eye;
+  // 壯闊模式：3 公尺內不變，更遠的一路拉開到約 60 公尺
+  const wide = r => !cloud.grand || r <= 3 ? r : 1 / (1 / 60 + Math.max(0, 1 / r - 1 / 8.45) * (1 / 3 - 1 / 60) / (1 / 3 - 1 / 8.45));
+  const reach = (r, p) => p < 0 ? Math.max(r, Math.min(wide(r), eye / Math.sin(-p) / S)) : wide(r);   // 地面不能被拉到地板下
   const P = [], C = [], G = [], U = [], E = [];
   const add = (t, p, g, layer) => {
     const x = Math.min(w - 1, (t / Math.PI + 1) / 2 * w | 0), y = Math.min(h - 1, (0.5 - p / Math.PI) * h | 0), i = (layer * h + y) * w + x, r = dist[i];
     if (!r) return;
     if (layer && r < dist[y * w + x] * 1.06) return;
     // 傾斜表面的粒子間距較大，放大粒子避免看到縫隙
-    const o = Math.max(1, Math.round(g / Math.PI * h)); let dz = 0;
+    const o = Math.max(1, Math.round(g / Math.PI * h)), far = reach(r, p); let dz = 0;
     for (const q of [dist[i - x + (x + o) % w], y + o < h ? dist[i + o * w] : r]) { const d = Math.abs(q - r); if (q && d < r * 0.2) dz = Math.max(dz, d); }
-    const c = Math.cos(p), R = r * S, gap = g * R * clamp(Math.sqrt(1 + (dz / (g * r)) ** 2) * 0.9, 1, 4);
+    const c = Math.cos(p), R = far * S, gap = g * R * clamp(Math.sqrt(1 + (dz / (g * r)) ** 2) * 0.9, 1, 1.9);
     P.push(Math.sin(t) * c * R, Math.max(0, eye + Math.sin(p) * R), -Math.cos(t) * c * R);
     C.push(rgb[i * 4], rgb[i * 4 + 1], rgb[i * 4 + 2]); G.push(gap); U.push(t / Math.PI / 2 + 0.5, p / Math.PI + 0.5, 0); E.push(layer);
   };
@@ -2057,7 +2071,7 @@ function buildPano() {
   sphere(budget * 0.35, (t, p, g) => add(t, p, g, 1));
   const bd = cloud.pano.bd ||= panoBackdrop(cloud.pano);
   sphere(budget * 0.3, (t, p, g) => {
-    const i = Math.min(bd.H - 1, (0.5 - p / Math.PI) * bd.H | 0) * bd.W + Math.min(bd.W - 1, (t / Math.PI + 1) / 2 * bd.W | 0), R = bd.d[i] * S, c = Math.cos(p);
+    const i = Math.min(bd.H - 1, (0.5 - p / Math.PI) * bd.H | 0) * bd.W + Math.min(bd.W - 1, (t / Math.PI + 1) / 2 * bd.W | 0), R = bd.d[i] && reach(bd.d[i], p) * S, c = Math.cos(p);
     if (!R) return;
     P.push(Math.sin(t) * c * R, Math.max(0, eye + Math.sin(p) * R), -Math.cos(t) * c * R);
     C.push(bd.c[i * 3], bd.c[i * 3 + 1], bd.c[i * 3 + 2]); G.push(g * R * 1.15); U.push(t / Math.PI / 2 + 0.5, p / Math.PI + 0.5, 0); E.push(1);
@@ -2110,7 +2124,8 @@ function surroundPhoto(zs, tx, ty, eye) {
     if (!side && Math.abs(k) <= ty) return;                     // 照片本身的範圍
     const { u, v, over } = at(t, p);
     const x = clamp((u + 1) / 2 * nx | 0, 0, nx - 1), y = clamp((1 - v) / 2 * ny | 0, 0, ny - 1), i = y * nx + x;
-    const b = smooth(Math.hypot(Math.max(0, a - H), over) / 0.9) * 2, l = Math.min(1, b | 0), f = b - l, get = c => levels[l][c][i] * (1 - f) + levels[l + 1][c][i] * f;
+    const b = cloud.grand ? smooth(Math.hypot(Math.max(0, a - H), over) / 1.6) : smooth(Math.hypot(Math.max(0, a - H), over) / 0.9) * 2,   // 風景照四周只輕微模糊，山和天空才會一路延伸
+       l = Math.min(1, b | 0), f = b - l, get = c => levels[l][c][i] * (1 - f) + levels[l + 1][c][i] * f;
     let R = 1 / get(3) / Math.cos(Math.min(a, H)), top = R * 1.4; R = Math.min(R / Math.cos(p), top);
     if (p < 0) R = Math.min(R, eye / Math.sin(-p));             // 貼齊地板
     const c = Math.cos(p), dim = 1 - 0.25 * Math.min(1, b / 2);
@@ -2120,17 +2135,27 @@ function surroundPhoto(zs, tx, ty, eye) {
   return { pts: new Float32Array(pts), col: new Uint8Array(out), eye: 0, rim: true };
 }
 
+/** 是不是風景照：上方大半是最遠的東西（天空、遠山），下方明顯比較近。只看 AI 景深，亮度推估的不準 */
+function isLandscape() {
+  if (cloud.pano) return !cloud.pano.name.includes('：');       // 內建的「風景」組
+  const { depth, nx, ny } = cloud, rows = (a, b) => depth.subarray(Math.floor(ny * a) * nx, Math.floor(ny * b) * nx);
+  const top = rows(0, 0.25), low = rows(0.8, 1);
+  cloud.sky = top.reduce((k, v) => k + (v < 0.08), 0) / top.length; cloud.ground = low.reduce((k, v) => k + v, 0) / low.length;
+  return !cloud.mock && cloud.rawFar < 0.015 && cloud.sky > 0.55 && cloud.ground > 0.3;
+}
 function buildScene() {
+  const grand = cloud.grand = settings.grand === 'auto' ? isLandscape() : settings.grand === 'on';
+  cloud.u.uWave.value = grand ? 1 : 0;
   if (cloud.pano) return buildPano();
   const sides = cloud.sides;
   const { nx, ny, col, rnd, depth, aspect, eye } = cloud, n = nx * ny;
-  const tx = CFG.photoTan * Math.min(1, aspect), ty = tx / aspect;
-  const near = CFG.nearDist, far = near + 1 + settings.relief * 11;
+  const tx = (grand ? CFG.grandTan : CFG.photoTan) * Math.min(1, aspect), ty = tx / aspect;
+  const near = CFG.nearDist, far = near + 1 + settings.relief * (grand ? 110 : 11);   // 壯闊模式：最遠的山和天空約在 60 公尺外
   const zs = new Float32Array(n), kx = x => ((x + 0.5) / nx * 2 - 1) * tx, ky = y => (1 - (y + 0.5) / ny * 2) * ty;
   // 自動決定大小：遠景照片拉近、近物照片推遠，讓主要表面都落在幾步路內
   const mid = [];
   for (let y = Math.floor(ny * 0.4); y < ny * 0.6; y++) for (let x = Math.floor(nx * 0.3); x < nx * 0.7; x++) mid.push(depth[y * nx + x]);
-  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * clamp(CFG.roomDepth * (m / near + (1 - m) / far), 0.4, 1.8);
+  const m = mid.sort((a, b) => a - b)[mid.length >> 1], S = settings.size * clamp((grand ? 6 : CFG.roomDepth) * (m / near + (1 - m) / far), grand ? 0.8 : 0.4, 1.8);
   for (let y = 0, i = 0; y < ny; y++) for (let x = 0; x < nx; x++, i++) {
     let z = S / (depth[i] / near + (1 - depth[i]) / far);
     const k = ky(y); if (k < 0) z = Math.min(z, eye / -k);      // 貼齊地板
@@ -2146,7 +2171,7 @@ function buildScene() {
     const X = x + dx, Y = y + dy;
     if (X < 0 || Y < 0 || X >= nx || Y >= ny) continue;
     const zb = zs[Y * nx + X];
-    if (zb > zs[i] * EDGE) rims.push([x, y, dx, dy, zs[i], zb]);
+    if (zb > zs[i] * EDGE && 1 / zs[i] - 1 / zb > 0.02) rims.push([x, y, dx, dy, zs[i], zb]);
   }
   // 側面厚度：沿視線往後，正面看不到，走到側邊才看得見
   if (!sides) for (const [x, y, , , zf, zb] of rims) {
@@ -2283,7 +2308,7 @@ function sortCloud(force) {
   const key = cloud.key?.length === m ? cloud.key : (cloud.key = new Uint16Array(m)), count = new Uint32Array(BINS + 1);
   for (let i = 0; i < m; i++) {
     const d = Math.hypot(w[i * 3] - e.x, w[i * 3 + 1] - e.y, w[i * 3 + 2] - e.z);
-    key[i] = BINS - 1 - Math.min(BINS - 1, d / 30 * BINS | 0);                             // 遠的排前面
+    key[i] = BINS - 1 - (d / (d + 8) * (BINS - 1) | 0);                             // 遠的排前面
     count[key[i] + 1]++;
   }
   for (let b = 0; b < BINS; b++) count[b + 1] += count[b];
@@ -2322,7 +2347,7 @@ function animateCloud(now) {
   else if (app.state === 'COMPUTING') {
     cloud.form = 0; cloud.scatter = HOVER * smooth((t - 120) / 900) * (1 - u.uBall.value);   // 聚成光點後就不再鬆散
   } else if (app.state === 'EXPAND') {
-    const p = clamp(t / CFG.expandMs, 0, 1);
+    const p = clamp(t / (cloud.grand ? CFG.grandMs : CFG.expandMs), 0, 1);
     cloud.from ??= cloud.scatter;
     // 前 28% 炸開到最大，之後隨聚合逐漸歸零
     cloud.scatter = p < 0.28 ? cloud.from + (1 - cloud.from) * (1 - (1 - p / 0.28) ** 3) : 1 - smooth((p - 0.28) / 0.72);
@@ -2636,6 +2661,13 @@ $('btnAround').onclick = () => { settings.around = !settings.around; showAround(
 function showSolid() { $('btnSolid').textContent = '補縫隙：' + (settings.solid ? '開' : '關'); }
 showSolid();
 $('btnSolid').onclick = () => { settings.solid = !settings.solid; showSolid(); saveSettings(); };
+const GRAND = { auto: '自動', on: '開', off: '關' };
+function showGrand() { $('btnGrand').textContent = '壯闊模式：' + GRAND[settings.grand]; }
+showGrand();
+$('btnGrand').onclick = () => {
+  settings.grand = { auto: 'on', on: 'off', off: 'auto' }[settings.grand]; showGrand(); saveSettings();
+  if (cloud?.base || cloud?.pano && cloud.total) { cloud.sides = null; buildScene(); refillSoon(); }
+};
 function showCard() { $('btnCard').textContent = '圖卡定位：' + (settings.card ? '開' : '關'); }
 showCard();
 $('btnCard').onclick = () => { settings.card = !settings.card; resetCard(); showCard(); saveSettings(); };
